@@ -20326,8 +20326,8 @@ diff -urN a/srwz_aot.py b/srwz_aot.py
 +print('VU1 AOT:',len(images),'images,',sum(map(len,images.values())),'slots,',stall_stats[0],'of',stall_stats[1],'distinct handlers stall-free')
 diff -urN a/srwz_callbacks.py b/srwz_callbacks.py
 --- a/srwz_callbacks.py	1970-01-01 09:00:00
-+++ b/srwz_callbacks.py	2026-12-23 10:49:59
-@@ -0,0 +1,105 @@
++++ b/srwz_callbacks.py	2026-12-30 23:57:51
+@@ -0,0 +1,107 @@
 +"""Restore SRW Z KR dispatch entries in build-local generated sources."""
 +from pathlib import Path
 +import sys, struct, re, hashlib
@@ -20426,6 +20426,8 @@ diff -urN a/srwz_callbacks.py b/srwz_callbacks.py
 +    ('        case 0x757624u:', '        case 0x7575d0u: goto label_7575d0;'),
 +    ('    ctx->pc = 0x7575D0u;\n    // 0x7575d0: 0x27bdffe0','label_7575d0:'),
 +    ('    {0x757624u, &ov_stg_001::sub_00757580_0x757580},','    {0x7575d0u, &ov_stg_001::sub_00757580_0x757580},')]:
++    if '{0x7575d0u, &' in stage: # translated as a function of its own
++        break
 +    if stage.count(anchor)!=1:
 +        raise ValueError('check stg_001 callback')
 +    if insert not in stage:
