@@ -1,0 +1,27 @@
+diff --git a/ps2xRuntime/include/runtime/ps2_frame_hash.h b/ps2xRuntime/include/runtime/ps2_frame_hash.h
+index b065109..811d702 100644
+--- a/ps2xRuntime/include/runtime/ps2_frame_hash.h
++++ b/ps2xRuntime/include/runtime/ps2_frame_hash.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstddef>
+ 
+ // Per-VBlank state hashes for determinism checks (tools\checkpoint.ps1 verify).
+ //
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+index d64f38a..7fe4a81 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+@@ -3332,6 +3332,12 @@ namespace ps2_stubs
+         {
+             std::unique_lock<std::mutex> lock(g_mpeg_stub_mutex);
+             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
++#if !PS2X_HAS_FFMPEG
++            // Without a decoder the blocking read would never deliver a picture.
++            // Let the guest take its normal end-of-movie path.
++            playback.streamEnded = true;
++            playback.sawInput = true;
++#endif
+             // libmpeg calls sceMpegCbBackground while it waits for the IPU, i.e. during every
+             // picture's decode; games feed the demuxer from it (SRWZ's 0x18bcd0 feeds for a
+             // picture-size-dependent number of timer-0 ticks, the hardware's main feed). Once

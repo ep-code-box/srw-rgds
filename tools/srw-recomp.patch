@@ -1,0 +1,222 @@
+diff --git a/ps2xRecomp/include/ps2recomp/types.h b/ps2xRecomp/include/ps2recomp/types.h
+index 22cd535..392937b 100644
+--- a/ps2xRecomp/include/ps2recomp/types.h
++++ b/ps2xRecomp/include/ps2recomp/types.h
+@@ -204,6 +204,9 @@ namespace ps2recomp
+         // before. lean_codegen = true turns every trim on; each has its own key too
+         // (lean_pc_stores, lean_memory_helpers, lean_delay_slot_flags, lean_gpr_scalar,
+         // lean_zero_fold), read after lean_codegen so it can switch one trim off (or on alone).
++        // split_bound_functions: a stub address that no call names (only a tail jump, or nothing) ends the
++        // function it was read as a part of and starts one of its own, so that the binding takes effect.
++        bool splitBoundFunctions = false;
+         bool leanCodegen = false;
+         struct LeanOptions
+         {
+diff --git a/ps2xRecomp/src/lib/config_manager.cpp b/ps2xRecomp/src/lib/config_manager.cpp
+index c249a2b..82e4851 100644
+--- a/ps2xRecomp/src/lib/config_manager.cpp
++++ b/ps2xRecomp/src/lib/config_manager.cpp
+@@ -51,6 +51,7 @@ namespace ps2recomp
+                 config.outputGroupBytes = static_cast<uint32_t>(groupBytes);
+             }
+             config.resumeIntoOwner = toml::find_or<bool>(general, "resume_into_owner", config.resumeIntoOwner);
++            config.splitBoundFunctions = toml::find_or<bool>(general, "split_bound_functions", config.splitBoundFunctions);
+             config.leanCodegen = toml::find_or<bool>(general, "lean_codegen", config.leanCodegen);
+             if (config.leanCodegen)
+             {
+@@ -312,6 +313,7 @@ namespace ps2recomp
+         general["low_memory_mode"] = config.lowMemoryMode;
+         general["output_group_bytes"] = static_cast<int64_t>(config.outputGroupBytes);
+         general["resume_into_owner"] = config.resumeIntoOwner;
++        general["split_bound_functions"] = config.splitBoundFunctions;
+         general["lean_codegen"] = config.leanCodegen;
+         general["lean_pc_stores"] = config.lean.pcStores;
+         general["lean_memory_helpers"] = config.lean.memoryHelpers;
+diff --git a/ps2xRecomp/src/lib/control_flow_emitter.cpp b/ps2xRecomp/src/lib/control_flow_emitter.cpp
+index 264d8ca..019b466 100644
+--- a/ps2xRecomp/src/lib/control_flow_emitter.cpp
++++ b/ps2xRecomp/src/lib/control_flow_emitter.cpp
+@@ -472,10 +472,10 @@ namespace ps2recomp
+             return fmt::format("GPR_U64(ctx, {}) != GPR_U64(ctx, {})", rsReg, rtReg);
+         case OPCODE_BLEZ:
+         case OPCODE_BLEZL:
+-            return fmt::format("GPR_S32(ctx, {}) <= 0", rsReg);
++            return fmt::format("GPR_S64(ctx, {}) <= 0", rsReg);
+         case OPCODE_BGTZ:
+         case OPCODE_BGTZL:
+-            return fmt::format("GPR_S32(ctx, {}) > 0", rsReg);
++            return fmt::format("GPR_S64(ctx, {}) > 0", rsReg);
+         case OPCODE_REGIMM:
+             switch (m_branchInst.rt)
+             {
+@@ -483,12 +483,12 @@ namespace ps2recomp
+             case REGIMM_BLTZL:
+             case REGIMM_BLTZAL:
+             case REGIMM_BLTZALL:
+-                return fmt::format("GPR_S32(ctx, {}) < 0", rsReg);
++                return fmt::format("GPR_S64(ctx, {}) < 0", rsReg);
+             case REGIMM_BGEZ:
+             case REGIMM_BGEZL:
+             case REGIMM_BGEZAL:
+             case REGIMM_BGEZALL:
+-                return fmt::format("GPR_S32(ctx, {}) >= 0", rsReg);
++                return fmt::format("GPR_S64(ctx, {}) >= 0", rsReg);
+             default:
+                 return "false";
+             }
+diff --git a/ps2xRecomp/src/lib/elf_parser.cpp b/ps2xRecomp/src/lib/elf_parser.cpp
+index 9d3b9f0..3841a13 100644
+--- a/ps2xRecomp/src/lib/elf_parser.cpp
++++ b/ps2xRecomp/src/lib/elf_parser.cpp
+@@ -1922,6 +1922,23 @@ namespace ps2recomp
+                   [](const Function &a, const Function &b)
+                   { return a.start < b.start; });
+ 
++        // A discovered start right after a control transfer is that instruction's delay slot, not a
++        // function: kept, it would cut the slot (often the epilogue's stack release) off its owner.
++        // A prologue there is a real start: the word before it is then data or unreachable code.
++        std::erase_if(functions, [&](const Function &func)
++                      {
++                          if (authoritativeEndByStart.contains(func.start) || !func.name.starts_with("sub_"))
++                              return false;
++                          const Section *section = FindFunctionSectionByAddress(m_sections, func.start);
++                          uint32_t before = 0, first = 0;
++                          if (!section || func.start < section->address + MIPS_INSTRUCTION_SIZE ||
++                              !ReadSectionWord(*section, func.start - section->address - MIPS_INSTRUCTION_SIZE, before) ||
++                              !ReadSectionWord(*section, func.start - section->address, first))
++                              return false;
++                          const bool prologue = (first >> 16) == 0x27BDu && (first & 0x8000u) != 0;
++                          return IsControlTransfer(before) && !prologue;
++                      });
++
+         for (size_t index = 0; index < functions.size(); ++index)
+         {
+             Function &func = functions[index];
+diff --git a/ps2xRecomp/src/lib/function_emitter.cpp b/ps2xRecomp/src/lib/function_emitter.cpp
+index 0bd6524..b9a80c6 100644
+--- a/ps2xRecomp/src/lib/function_emitter.cpp
++++ b/ps2xRecomp/src/lib/function_emitter.cpp
+@@ -6,6 +6,8 @@
+ #include "ps2recomp/recompiler_reporter.h"
+ #include "ps2recomp/types.h"
+ 
++#include <fmt/format.h>
++
+ #include <algorithm>
+ #include <sstream>
+ #include <stdexcept>
+@@ -24,6 +26,52 @@ namespace ps2recomp
+             inst.function = SPECIAL_SLL;
+             return inst;
+         }
++
++        // The cycles of one round of a loop made of nothing but nops and one counter that its branch tests (the
++        // SDK samples' "wait a moment" loops, up to 100,000,000 rounds), or 0. The EE issues two such
++        // instructions a cycle.
++        uint32_t delayLoopCycles(const std::vector<Instruction> &instructions, size_t branch, const Instruction &delaySlot)
++        {
++            const Instruction &inst = instructions[branch];
++            const int32_t offset = static_cast<int32_t>(static_cast<int16_t>(inst.simmediate));
++            const bool equality = inst.opcode == OPCODE_BNE || inst.opcode == OPCODE_BNEL;
++            const bool sign = inst.opcode == OPCODE_REGIMM && (inst.rt == REGIMM_BGEZ || inst.rt == REGIMM_BLTZ);
++            if (!inst.isBranch || offset >= 0 || offset < -16 || !(equality || sign || inst.opcode == OPCODE_BGTZ))
++            {
++                return 0u;
++            }
++            const size_t length = static_cast<size_t>(-offset) - 1u; // before the branch
++            if (length > branch)
++            {
++                return 0u;
++            }
++            uint32_t counter = 0u;
++            const auto passes = [&](const Instruction &one)
++            {
++                if (one.raw == 0u)
++                {
++                    return true;
++                }
++                if (counter != 0u || one.opcode != OPCODE_ADDIU || one.rs != one.rt || one.rt == 0u)
++                {
++                    return false;
++                }
++                counter = one.rt;
++                return true;
++            };
++            for (size_t i = branch - length; i < branch; ++i)
++            {
++                if (instructions[i].address != inst.address - static_cast<uint32_t>(branch - i) * 4u || !passes(instructions[i]))
++                {
++                    return 0u;
++                }
++            }
++            if (!passes(delaySlot) || counter == 0u || (inst.rs != counter && !(equality && inst.rt == counter)))
++            {
++                return 0u;
++            }
++            return static_cast<uint32_t>(length + 3u) / 2u;
++        }
+     }
+ 
+     FunctionEmitter::FunctionEmitter(CodeGenerator &codeGenerator)
+@@ -171,7 +219,17 @@ namespace ps2recomp
+                     }
+                     else
+                     {
+-                        ss << cg.handleBranchDelaySlots(inst, *delaySlot, function, analysisResult);
++                        std::string code = cg.handleBranchDelaySlots(inst, *delaySlot, function, analysisResult);
++                        // A loop that only counts is there to pass time: what one round costs decides how long.
++                        if (const uint32_t cycles = delayLoopCycles(instructions, i, *delaySlot); cycles != 0u)
++                        {
++                            constexpr std::string_view charge = "eeCheckpointDue()";
++                            if (const size_t at = code.find(charge); at != std::string::npos)
++                            {
++                                code.replace(at, charge.size(), fmt::format("eeCheckpointDue({}u)", cycles));
++                            }
++                        }
++                        ss << code;
+                     }
+ 
+                     if (hasDecodedDelaySlot)
+diff --git a/ps2xRecomp/src/lib/ps2_recompiler.cpp b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+index 8df120c..a7eeed4 100644
+--- a/ps2xRecomp/src/lib/ps2_recompiler.cpp
++++ b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+@@ -1032,6 +1032,23 @@ namespace ps2recomp
+             }
+ 
+             m_functions = m_elfParser->extractFunctions();
++            if (m_config.splitBoundFunctions)
++            {
++                const auto later = [](uint32_t address, const Function &function) { return address < function.start; };
++                for (const auto &[start, handler] : m_stubHandlerBindingsByStart)
++                {
++                    if (resolveStubTarget(handler) == StubTarget::Unknown) continue;
++                    auto next = std::upper_bound(m_functions.begin(), m_functions.end(), start, later);
++                    if (next == m_functions.begin()) continue;
++                    auto owner = std::prev(next);
++                    if (owner->start == start || owner->end <= start) continue;
++                    Function bound = *owner;
++                    bound.name = handler;
++                    bound.start = start;
++                    owner->end = start;
++                    m_functions.insert(next, bound);
++                }
++            }
+             m_symbols = m_elfParser->extractSymbols();
+             m_sections = m_elfParser->getSections();
+             m_relocations = m_elfParser->getRelocations();
+@@ -2346,7 +2363,13 @@ namespace ps2recomp
+         uint32_t start = function.start;
+         uint32_t end = function.end;
+ 
+-        for (uint32_t address = start; address < end; address += 4)
++        // A function cut right after a branch (an entry point in the middle of code) still needs the
++        // branch's delay slot, which the next function also begins with.
++        const auto cutBeforeDelaySlot = [&](uint32_t address)
++        { return address == end && !instructions.empty() && instructions.back().hasDelaySlot &&
++                 instructions.back().address + 4u == end && m_elfParser->isValidAddress(address); };
++
++        for (uint32_t address = start; address < end || cutBeforeDelaySlot(address); address += 4)
+         {
+             try
+             {

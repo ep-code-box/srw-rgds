@@ -1,0 +1,389 @@
+diff -urN base/include/runtime/gs/gs_gpu_backend.h runtime/include/runtime/gs/gs_gpu_backend.h
+--- base/include/runtime/gs/gs_gpu_backend.h	2026-12-13 09:47:07
++++ runtime/include/runtime/gs/gs_gpu_backend.h	2026-12-13 11:02:15
+@@ -67,7 +67,7 @@
+         uint64_t textureTexels = 0;
+         uint64_t feedbackCopies = 0;
+         uint64_t programs = 0;     // shader programs compiled
+-        uint64_t presents = 0;
++        uint64_t presents = 0, patches = 0, saved = 0;
+     };
+     bool Active() noexcept; // a GPU backend draws (not passing through to the CPU backend)
+     Stats TakeStats() noexcept;
+diff -urN base/src/lib/gs/dirty_regions.h runtime/src/lib/gs/dirty_regions.h
+--- base/src/lib/gs/dirty_regions.h	1970-01-01 09:00:00
++++ runtime/src/lib/gs/dirty_regions.h	2026-12-13 11:01:38
+@@ -0,0 +1,35 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++namespace srwz {
++struct Rect { int x, y, w, h; };
++
++// Page addressing follows PixelStorageTraits::PageId. A nonzero block offset
++// can spill into the next physical page. Conservatively refresh both tiles.
++template<class Dirty>
++void dirtyRegions(std::vector<Rect>& out, int w, int h, int pw, int ph,
++                  uint32_t bp, uint32_t bw, Dirty dirty)
++{
++    out.clear();
++    const uint32_t pitch = bw * 64u / pw;
++    for (int y = 0; y < h; y += ph) {
++        int start = -1;
++        for (int x = 0; x < w; x += pw) {
++            uint32_t page = bp / 32u + (y / ph) * pitch + x / pw;
++            bool hit = dirty(page % 512u) || ((bp % 32u) && dirty((page + 1) % 512u));
++            if (hit && start < 0) start = x;
++            if (start < 0 || (hit && x + pw < w)) continue;
++            const int width = (hit ? w : x) - start;
++            const int height = std::min(ph, h-y);
++            if (!out.empty() && out.back().x == start && out.back().w == width &&
++                out.back().y + out.back().h == y)
++                out.back().h += height;
++            else
++                out.push_back({start,y,width,height});
++            start = -1;
++        }
++    }
++}
++}
+diff -urN base/src/lib/gs/gs_frontend.cpp runtime/src/lib/gs/gs_frontend.cpp
+--- base/src/lib/gs/gs_frontend.cpp	2026-12-13 10:50:18
++++ runtime/src/lib/gs/gs_frontend.cpp	2026-12-13 11:03:02
+@@ -637,33 +637,41 @@
+             }
+             m_asyncPresentDebugPending = false;
+         }
+-        if (record)
+-        {
+-            std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+-            recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
+-        }
+         if (m_asyncPresentPending.exchange(true))
+-            return; // the previous one is still in the queue: keep showing the last picture
++            return;
+         {
+-            std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+-            if (!m_privRegs)
++            // A GIF packet can hold m_stateMutex across texture conversion and
++            // GL calls. Do not stall input and display behind the whole packet.
++            std::unique_lock<std::recursive_mutex> lock(m_stateMutex, std::try_to_lock);
++            std::lock_guard<std::mutex> requestLock(m_asyncPresentMutex);
++            if (lock.owns_lock())
+             {
+-                m_asyncPresentPending.store(false);
+-                return;
++                if (record)
++                    recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
++                m_asyncPresentRequest = buildPresentationRequestUnlocked();
+             }
+-            std::lock_guard<std::mutex> requestLock(m_asyncPresentMutex);
+-            m_asyncPresentRequest = buildPresentationRequestUnlocked();
++            else
++                m_asyncPresentRequest.vsyncTick = UINT64_MAX; // snapshot at queue position
+         }
+         gsTrace().present();
+         if (!m_asyncPresentCall)
+         {
+             m_asyncPresentCall = [this]
+             {
++                struct ClearPending {
++                    std::atomic<bool>& pending;
++                    ~ClearPending() { pending.store(false); }
++                } clear{m_asyncPresentPending};
+                 GSPresentationRequest request;
+                 {
+                     std::lock_guard<std::mutex> requestLock(m_asyncPresentMutex);
+                     request = m_asyncPresentRequest;
+                 }
++                if (request.vsyncTick == UINT64_MAX)
++                {
++                    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++                    request = buildPresentationRequestUnlocked();
++                }
+                 PresentationFrame frame{};
+                 if (m_backend)
+                 {
+@@ -672,7 +680,6 @@
+                     frame = m_backend->Present(request);
+                 }
+                 storeHostPresentationFrame(std::move(frame), false);
+-                m_asyncPresentPending.store(false);
+             };
+         }
+         AsyncCommand command;
+diff -urN base/src/lib/gs/gs_gpu_backend.cpp runtime/src/lib/gs/gs_gpu_backend.cpp
+--- base/src/lib/gs/gs_gpu_backend.cpp	2026-12-13 10:59:34
++++ runtime/src/lib/gs/gs_gpu_backend.cpp	2026-12-13 11:02:15
+@@ -33,6 +33,8 @@
+ #include <GLES3/gl3.h>
+ 
+ #include <algorithm>
++#include "dirty_regions.h"
++#include <bitset>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -93,7 +95,7 @@
+     struct AtomicStats
+     {
+         std::atomic<uint64_t> draws{0}, primitives{0}, flushes{0}, readbackPages{0}, uploadPages{0},
+-            textureDecodes{0}, textureTexels{0}, feedbackCopies{0}, programs{0}, presents{0};
++            textureDecodes{0}, textureTexels{0}, feedbackCopies{0}, programs{0}, presents{0}, patches{0}, saved{0};
+     };
+     AtomicStats g_stats;
+ 
+@@ -688,6 +690,7 @@
+     {
+         Draw,
+         Upload,
++        PatchTexture,
+         Copy,
+         ClearDepth,
+     };
+@@ -830,6 +833,8 @@
+         s.textureTexels = g_stats.textureTexels.exchange(0, std::memory_order_relaxed);
+         s.feedbackCopies = g_stats.feedbackCopies.exchange(0, std::memory_order_relaxed);
+         s.programs = g_stats.programs.exchange(0, std::memory_order_relaxed);
++        s.patches = g_stats.patches.exchange(0, std::memory_order_relaxed);
++        s.saved = g_stats.saved.exchange(0, std::memory_order_relaxed);
+         s.presents = g_stats.presents.exchange(0, std::memory_order_relaxed);
+         return s;
+     }
+@@ -874,6 +879,9 @@
+     // Textures
+     std::unordered_map<uint64_t, TexEntry> textures;
+     size_t textureBytes = 0;
++    std::vector<srwz::Rect> dirty;
++    const bool patches = envFlag("SRWZ_PARTIAL_TEX", true);
++    const bool traceTextures = envFlag("SRWZ_TRACE_TEX", false);
+     std::array<GLuint, 3> paletteAtlas{};
+     int atlasIndex = 0;
+     int atlasRow = 0;
+@@ -1573,6 +1581,7 @@
+         GSTexaReg texa;
+         uint8_t *indices;
+         uint32_t *rgba;
++        int x = 0, y = 0;
+     };
+ 
+     static void decodeRows(void *context, int ys, int ye)
+@@ -1581,7 +1590,7 @@
+         for (int v = ys; v <= ye; ++v)
+             for (int u = 0; u < j.w; ++u)
+             {
+-                const uint32_t raw = j.read(j.vram, j.tbp0, j.tbw, static_cast<uint32_t>(u), static_cast<uint32_t>(v));
++                const uint32_t raw = j.read(j.vram, j.tbp0, j.tbw, static_cast<uint32_t>(u + j.x), static_cast<uint32_t>(v + j.y));
+                 const size_t i = static_cast<size_t>(v) * j.w + u;
+                 if (j.indices)
+                     j.indices[i] = static_cast<uint8_t>(raw);
+@@ -1592,6 +1601,54 @@
+             }
+     }
+ 
++    // Queue updates in draw order. Mutating a texture immediately here would
++    // also change earlier draws still waiting in cmds.
++    bool updateTexture(TexEntry &e, const GSDrawState &s, ReadFn read)
++    {
++        const auto &t = s.context.tex0;
++        uint32_t pw, ph;
++        pageExtentFor(t.psm, pw, ph);
++        srwz::dirtyRegions(dirty, e.w, e.h, pw, ph, t.tbp0, t.tbw,
++                           [&](unsigned p) { return writeStamp[p] > e.stamp; });
++        size_t changed = 0;
++        for (auto r : dirty) changed += size_t(r.w) * r.h;
++        const size_t total = size_t(e.w) * e.h;
++        if (!changed || dirty.size() > 12 || changed * 4 >= total * 3)
++            return false;
++        for (auto r : dirty)
++        {
++            Cmd c;
++            c.kind = CmdKind::PatchTexture;
++            c.texture = e.texture;
++            c.indexed = e.indexed;
++            c.x = r.x; c.y = r.y; c.w = r.w; c.h = r.h;
++            c.dataOffset = staging.size();
++            const size_t count = size_t(r.w) * r.h;
++            staging.resize(c.dataOffset + count * (e.indexed ? 1u : 4u));
++            uint8_t *dst = staging.data() + c.dataOffset;
++            DecodeJob job{vram, read, t.tbp0, t.tbw, t.psm, r.w, s.texa, nullptr, nullptr, r.x, r.y};
++            if (e.indexed) job.indices = dst;
++            else {
++                scratchRGBA.resize(count);
++                job.rgba = scratchRGBA.data();
++            }
++            if (count >= 16384u)
++                ps2x::gs::RasterPool::instance().run(0, r.h - 1, std::max(2, 16384 / r.w), &Impl::decodeRows, &job);
++            else
++                decodeRows(&job, 0, r.h - 1);
++            if (!e.indexed) std::memcpy(dst, job.rgba, count * 4);
++            cmds.push_back(c);
++        }
++        e.stamp = stamp;
++        e.lastUse = ++useCounter;
++        statAdd(g_stats.textureDecodes);
++        statAdd(g_stats.textureTexels, changed);
++        statAdd(g_stats.patches);
++        statAdd(g_stats.saved, total - changed);
++        return true;
++    }
++    std::vector<uint32_t> scratchRGBA;
++
+     // The texture decoded from local memory (indices or RGBA), cached while its pages are not
+     // written.
+     TexEntry *decodedTexture(const GSDrawState &state)
+@@ -1620,11 +1677,13 @@
+                     newest = writeStamp[p];
+                     whyPage = p;
+                 }
+-            if (newest <= it->second.stamp)
++            if (it->second.w == w && it->second.h == h && newest <= it->second.stamp)
+             {
+                 it->second.lastUse = ++useCounter;
+                 return &it->second;
+             }
++            if (patches && it->second.w == w && it->second.h == h && updateTexture(it->second, state, read))
++                return &it->second;
+             why = "page changed";
+             textureBytes -= it->second.bytes;
+             deferDeleteTexture(it->second.texture);
+@@ -1648,6 +1707,7 @@
+             textures.erase(oldest);
+         }
+ 
++        if (traceTextures)
+         {
+             char line[160];
+             std::snprintf(line, sizeof(line), "texture decode (%s%s%u): tbp=%u tbw=%u psm=0x%x %dx%d", why,
+@@ -1664,7 +1724,14 @@
+         e.stamp = stamp;
+         e.lastUse = ++useCounter;
+         e.bytes = bytes;
+-        forEachPage(tex.psm, tex.tbp0, tex.tbw, 0, 0, w - 1, h - 1, [&](uint32_t p, bool) { e.pages.push_back(p); });
++        uint32_t pw, ph;
++        pageExtentFor(tex.psm, pw, ph);
++        for (unsigned y = 0; y < unsigned(h); y += ph)
++            for (unsigned x = 0; x < unsigned(w); x += pw) {
++                unsigned p = tex.tbp0 / 32u + y / ph * (tex.tbw * 64u / pw) + x / pw;
++                e.pages.push_back(p % kPages);
++                if (tex.tbp0 % 32u) e.pages.push_back((p + 1) % kPages);
++            }
+ 
+         static std::vector<uint8_t> indices;
+         static std::vector<uint32_t> rgba;
+@@ -2171,12 +2238,12 @@
+             tu1 = std::clamp(tu1, 0, ew - 1);
+             tv0 = std::clamp(tv0, 0, eh - 1);
+             tv1 = std::clamp(tv1, 0, eh - 1);
+-            std::vector<uint32_t> texPages;
++            std::bitset<kPages> texPages;
+             forEachPage(ctx.tex0.psm, ctx.tex0.tbp0, ctx.tex0.tbw, tu0, tv0, tu1, tv1,
+-                        [&](uint32_t p, bool) { texPages.push_back(p); });
++                        [&](uint32_t p, bool) { texPages.set(p); });
+             forEachPage(ctx.frame.psm, GSInternal::framePageBaseToBlock(ctx.frame.fbp), ctx.frame.fbw, bx0, by0, bx1, by1,
+                         [&](uint32_t p, bool) {
+-                            if (!feedback && std::find(texPages.begin(), texPages.end(), p) != texPages.end())
++                            if (!feedback && texPages[p])
+                                 feedback = true;
+                         });
+         }
+@@ -2292,7 +2359,7 @@
+         default:
+             break;
+         }
+-        if (verts.size() >= (1u << 20))
++        if (verts.size() >= (1u << 20) || cmds.size() >= 128 || staging.size() >= (4u << 20))
+             executePending();
+     }
+ 
+@@ -2369,6 +2436,18 @@
+             {
+                 switch (c.kind)
+                 {
++                case CmdKind::PatchTexture:
++                {
++                    const int unit = c.indexed ? 1 : 0;
++                    glActiveTexture(GL_TEXTURE0 + unit);
++                    glBindTexture(GL_TEXTURE_2D, c.texture);
++                    boundTex[unit] = c.texture;
++                    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++                    glTexSubImage2D(GL_TEXTURE_2D, 0, c.x, c.y, c.w, c.h,
++                                    c.indexed ? GL_RED_INTEGER : GL_RGBA, GL_UNSIGNED_BYTE,
++                                    staging.data() + c.dataOffset);
++                    break;
++                }
+                 case CmdKind::Upload:
+                     glActiveTexture(GL_TEXTURE0);
+                     glBindTexture(GL_TEXTURE_2D, c.rt->texture);
+diff -urN base/src/lib/ps2_runtime.cpp runtime/src/lib/ps2_runtime.cpp
+--- base/src/lib/ps2_runtime.cpp	2026-12-13 09:49:10
++++ runtime/src/lib/ps2_runtime.cpp	2026-12-13 11:03:02
+@@ -2842,6 +2842,14 @@
+     uint64_t perfLastVsync = m_memory.gs().vsyncTick.load(std::memory_order_relaxed);
+     uint64_t perfHostFrames = 0;
+     double perfWorstMs = 0.0;
++    double maxLatch = 0, maxDraw = 0, maxSwap = 0;
++    auto phaseStart = runStart;
++    auto phase = [&](double &peak) {
++        if (perfPeriod <= 0) return;
++        auto now = std::chrono::steady_clock::now();
++        peak = std::max(peak, std::chrono::duration<double, std::milli>(now - phaseStart).count());
++        phaseStart = now;
++    };
+     auto perfFrameStart = runStart;
+     m_gs.takeAsyncBusyUs();
+     if (headless)
+@@ -2878,13 +2886,16 @@
+                 {
+                     const ps2x::gsgpu::Stats st = ps2x::gsgpu::TakeStats();
+                     std::snprintf(line + n, sizeof(line) - static_cast<size_t>(n),
+-                                  " prims/s=%.0f draws/s=%.0f flush/s=%.0f readback=%llu upload=%llu tex=%llu(%lluK texels) fb=%llu progs=%llu",
++                                  " prims/s=%.0f draws/s=%.0f flush/s=%.0f readback=%llu upload=%llu tex=%llu(%lluK texels) fb=%llu progs=%llu presents=%llu patch=%llu savedK=%llu latchMaxMs=%.1f drawMaxMs=%.1f swapMaxMs=%.1f",
+                                   static_cast<double>(st.primitives) / dt, static_cast<double>(st.draws) / dt,
+                                   static_cast<double>(st.flushes) / dt,
+                                   static_cast<unsigned long long>(st.readbackPages), static_cast<unsigned long long>(st.uploadPages),
+                                   static_cast<unsigned long long>(st.textureDecodes),
+                                   static_cast<unsigned long long>(st.textureTexels / 1000u),
+-                                  static_cast<unsigned long long>(st.feedbackCopies), static_cast<unsigned long long>(st.programs));
++                                  static_cast<unsigned long long>(st.feedbackCopies), static_cast<unsigned long long>(st.programs),
++                                  static_cast<unsigned long long>(st.presents),
++                                  static_cast<unsigned long long>(st.patches),
++                                  static_cast<unsigned long long>(st.saved / 1000u), maxLatch, maxDraw, maxSwap);
+                 }
+                 std::cout << line << std::endl;
+                 perfLast = now;
+@@ -2892,6 +2903,7 @@
+                 perfLastVsync = vsync;
+                 perfHostFrames = 0;
+                 perfWorstMs = 0.0;
++                maxLatch = maxDraw = maxSwap = 0;
+             }
+         }
+         if (const char *why = ps2x::headless::pollStopRequest())
+@@ -3021,7 +3033,9 @@
+ 
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
++        if (perfPeriod > 0) phaseStart = std::chrono::steady_clock::now();
+         UploadFrame(frameTex, this, presentWidth, presentHeight);
++        phase(maxLatch);
+ 
+         BeginDrawing();
+         ClearBackground(BLACK);
+@@ -3059,12 +3073,14 @@
+         {
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+         }
++        phase(maxDraw);
+         EndDrawing();
+         if (gpuFrame)
+         {
+             ps2x::gsgpu::HostEndDraw(drawnGpuFrame);
+         }
+ 
++        phase(maxSwap); // includes raylib frame pacing and release fence
+         if (IsKeyPressed(KEY_F5))
+         {
+             PS2SnapshotService::requestFromHost(*this);

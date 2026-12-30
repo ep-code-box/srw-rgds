@@ -1,0 +1,13 @@
+# Only our own scripts, patches and notes. Games, builds, generated code and other repositories stay out.
+/*
+!/.gitignore
+!/tools/
+!/*.md
+*.log
+*.iso
+*.chd
+*.bin
+*.elf
+*.png
+__pycache__/
+.DS_Store
