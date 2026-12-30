@@ -1235,10 +1235,10 @@ diff -urN a/include/runtime/ps2_mpeg2_video.h b/include/runtime/ps2_mpeg2_video.
 +}
 diff -urN a/include/runtime/ps2_overlay.h b/include/runtime/ps2_overlay.h
 --- a/include/runtime/ps2_overlay.h	1970-01-01 09:00:00
-+++ b/include/runtime/ps2_overlay.h	2026-12-23 08:11:18
-@@ -0,0 +1,30 @@
++++ b/include/runtime/ps2_overlay.h	2026-12-31 00:40:42
+@@ -0,0 +1,32 @@
 +#pragma once
-+// The port's own settings over the game picture: a small menu (left stick click) and a frame rate
++// The port's own settings over the game picture: a small menu (the PS2X_MENU_KEY button, else left stick click) and a frame rate
 +// counter. On when PS2X_OPTIONS_FILE names the file that keeps the settings; otherwise nothing here
 +// runs. PS2X_OVERLAY_FONT: a font with Hangul (English labels without one).
 +#include <atomic>
@@ -1250,6 +1250,8 @@ diff -urN a/include/runtime/ps2_overlay.h b/include/runtime/ps2_overlay.h
 +    // Drops the pad for the game: the menu is open, or a button that closed it is still held.
 +    inline std::atomic<bool> g_capture{false};
 +    inline std::atomic<bool> g_enabled{false};
++    // The left stick click opens the menu, so the game does not get it (PS2X_MENU_KEY names another button).
++    inline std::atomic<bool> g_usesL3{false};
 +    // Music keeps real time when the game cannot (EeScheduler).
 +    inline std::atomic<bool> g_soundRealtime{[]
 +                                             {
@@ -5115,7 +5117,7 @@ diff -urN a/src/lib/gs/gs_frontend.cpp b/src/lib/gs/gs_frontend.cpp
  
 diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
 --- a/src/lib/gs/gs_gpu_backend.cpp	2026-12-13 10:59:34
-+++ b/src/lib/gs/gs_gpu_backend.cpp	2026-12-30 22:59:31
++++ b/src/lib/gs/gs_gpu_backend.cpp	2026-12-31 00:42:57
 @@ -1,5 +1,7 @@
  // GPU GS backend: see gs_gpu_backend.h for the design.
  
@@ -7868,10 +7870,43 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                  const size_t i = static_cast<size_t>(v) * j.w + u;
                  if (j.indices)
                      j.indices[i] = static_cast<uint8_t>(raw);
-@@ -1592,6 +3672,80 @@
+@@ -1592,6 +3672,134 @@
              }
      }
  
++    // Writing a part of a texture the GPU still reads from makes the driver copy all of it, out of memory that is
++    // slow to read (about 2 ms on the RG DS). With the CPU copy at hand, the whole of it goes into one that is not in
++    // use instead, and the old one waits here for its turn (SRWZ_IDLE_TEX=0: off). 0: none free yet.
++    const bool useIdle = envFlag("SRWZ_IDLE_TEX", true);
++    std::map<uint32_t, std::deque<SpareTexture>> idle;
++    std::vector<uint8_t> patchScratch;
++    size_t idleMade = 0;
++    uint64_t idleMadeAt = 0;
++    static uint32_t idleKey(int w, int h) { return static_cast<uint32_t>(w) << 16 | static_cast<uint32_t>(h); }
++    GLuint idleTexture(int w, int h)
++    {
++        if (!useIdle)
++            return 0;
++        auto &list = idle[idleKey(w, h)];
++        if (!list.empty() && list.front().picture + 1u + frameFences.size() <= pictures)
++        {
++            const GLuint t = list.front().texture;
++            list.pop_front();
++            return t;
++        }
++        // A few a picture, 16 MB at most: a new one takes the driver a while too.
++        if (idleMadeAt == pictures * 4u + 3u || idleMade + static_cast<size_t>(w) * h > (16u << 20))
++            return 0;
++        idleMadeAt = idleMadeAt / 4u == pictures ? idleMadeAt + 1u : pictures * 4u;
++        idleMade += static_cast<size_t>(w) * h;
++        GLuint t = 0;
++        glGenTextures(1, &t);
++        glBindTexture(GL_TEXTURE_2D, t);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8UI, w, h, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, nullptr);
++        setNearest();
++        return t;
++    }
++
 +    // Queue updates in draw order. Mutating a texture immediately here would
 +    // also change earlier draws still waiting in cmds.
 +    bool updateTexture(TexEntry &e, const GSDrawState &s, ReadFn read)
@@ -7887,6 +7922,27 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
 +        if (!changed || dirty.size() > 12 || changed * 4 >= total * (texHistory ? 1 : 3))
 +            return false;
 +        materializePages(e.pages);
++        if (const GLuint fresh = e.indexed && !e.index.empty() ? idleTexture(e.w, e.h) : 0)
++        {
++            for (auto r : dirty)
++            {
++                const size_t count = size_t(r.w) * r.h;
++                patchScratch.resize(count);
++                DecodeJob job{vram, read, t.tbp0, t.tbw, t.psm, r.w, s.texa, patchScratch.data(), nullptr, r.x, r.y};
++                if (count >= 16384u)
++                    ps2x::gs::RasterPool::instance().run(0, r.h - 1, std::max(2, 16384 / r.w), &Impl::decodeRows, &job);
++                else
++                    decodeRows(&job, 0, r.h - 1);
++                for (int y = 0; y < r.h; ++y)
++                    std::memcpy(e.index.data() + (size_t(r.y) + y) * e.w + r.x, patchScratch.data() + size_t(y) * r.w, r.w);
++            }
++            glBindTexture(GL_TEXTURE_2D, fresh);
++            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, e.w, e.h, GL_RED_INTEGER, GL_UNSIGNED_BYTE, e.index.data());
++            idle[idleKey(e.w, e.h)].push_back({e.texture, {}, pictures});
++            e.texture = fresh;
++            dirty.clear();
++        }
 +        for (auto r : dirty)
 +        {
 +            Cmd c;
@@ -7949,7 +8005,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      // The texture decoded from local memory (indices or RGBA), cached while its pages are not
      // written.
      TexEntry *decodedTexture(const GSDrawState &state)
-@@ -1620,14 +3774,53 @@
+@@ -1620,14 +3828,53 @@
                      newest = writeStamp[p];
                      whyPage = p;
                  }
@@ -8006,7 +8062,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              textures.erase(it);
          }
  
-@@ -1635,6 +3828,16 @@
+@@ -1635,6 +3882,16 @@
          constexpr size_t kBudget = 128u << 20;
          constexpr size_t kMaxEntries = 512;
          const size_t bytes = static_cast<size_t>(w) * h * (indexed ? 1u : 4u);
@@ -8023,7 +8079,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          while (!textures.empty() && (textureBytes + bytes > kBudget || textures.size() >= kMaxEntries))
          {
              auto oldest = textures.end();
-@@ -1644,10 +3847,11 @@
+@@ -1644,10 +3901,11 @@
              if (oldest == textures.end())
                  break;
              textureBytes -= oldest->second.bytes;
@@ -8036,7 +8092,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          {
              char line[160];
              std::snprintf(line, sizeof(line), "texture decode (%s%s%u): tbp=%u tbw=%u psm=0x%x %dx%d", why,
-@@ -1658,39 +3862,117 @@
+@@ -1658,39 +3916,117 @@
                  logLimited("texnew", line, 40);
          }
          TexEntry e;
@@ -8169,7 +8225,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          statAdd(g_stats.textureDecodes);
          statAdd(g_stats.textureTexels, static_cast<uint64_t>(w) * h);
          textureBytes += bytes;
-@@ -1734,29 +4016,42 @@
+@@ -1734,29 +4070,42 @@
      }
  
      // A render target that holds the texture in a format the shader can sample directly.
@@ -8220,7 +8276,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      }
  
      // ------------------------------------------------------------------ batches
-@@ -1771,7 +4066,7 @@
+@@ -1771,7 +4120,7 @@
          {
          case GS_PRIM_LINE:
          case GS_PRIM_LINESTRIP:
@@ -8229,7 +8285,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              break;
          case GS_PRIM_POINT:
              primClass = 3;
-@@ -1811,6 +4106,44 @@
+@@ -1811,6 +4160,44 @@
          return k;
      }
  
@@ -8274,7 +8330,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      void closeBatch()
      {
          if (!open)
-@@ -1819,6 +4152,19 @@
+@@ -1819,6 +4206,19 @@
          const uint32_t count = static_cast<uint32_t>(verts.size()) - batchFirst;
          if (count == 0 || !setup.program)
              return;
@@ -8294,7 +8350,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          Cmd c;
          c.kind = CmdKind::Draw;
          c.rt = setup.rt;
-@@ -1827,7 +4173,9 @@
+@@ -1827,7 +4227,9 @@
          c.u = setup.u;
          c.texture = setup.texture;
          c.indexed = setup.indexed;
@@ -8304,7 +8360,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          c.mode = setup.mode;
          c.first = batchFirst;
          c.count = count;
-@@ -1836,6 +4184,11 @@
+@@ -1836,6 +4238,11 @@
          c.depthWrite = setup.depthWrite;
          c.depthFunc = setup.depthFunc;
          std::memcpy(c.colorMask, setup.colorMask, sizeof(c.colorMask));
@@ -8316,7 +8372,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          cmds.push_back(c);
          if (twoPass && setup.program2)
          {
-@@ -1851,12 +4204,20 @@
+@@ -1851,12 +4258,20 @@
          const GSDrawState &s = b.state;
          const GSContext &ctx = s.context;
          setup = BatchSetup{};
@@ -8339,7 +8395,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const bool ztest = ztst >= 2u;
          if (zwrite || ztest)
          {
-@@ -1899,7 +4260,9 @@
+@@ -1899,7 +4314,9 @@
          k.fge = s.prim.fge ? 1u : 0u;
          k.rtfmt = ctx.frame.psm == GS_PSM_CT24 ? 1u : ((ctx.frame.psm == GS_PSM_CT16 || ctx.frame.psm == GS_PSM_CT16S) ? 2u : 0u);
          const uint64_t primClass = (key.w[2] >> 26) & 3u;
@@ -8350,7 +8406,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (k.rtfmt == 1u)
              setup.colorMask[3] = false;
  
-@@ -1925,11 +4288,13 @@
+@@ -1925,11 +4342,13 @@
              u.texa[0] = s.texa.ta0;
              u.texa[1] = s.texa.ta1;
              u.texa[2] = s.texa.aem ? 1.0f : 0.0f;
@@ -8365,7 +8421,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      gpuPages = true;
              });
              bool done = false;
-@@ -1940,7 +4305,18 @@
+@@ -1940,7 +4359,18 @@
                  RenderTarget *src = textureTarget(tex, ew, eh, ox, oy, fmt);
                  if (src)
                  {
@@ -8385,7 +8441,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      GLuint texture = src->texture;
                      if (src == rt)
                      {
-@@ -1949,16 +4325,16 @@
+@@ -1949,16 +4379,16 @@
                          {
                              glGenTextures(1, &src->tempTexture);
                              glBindTexture(GL_TEXTURE_2D, src->tempTexture);
@@ -8407,7 +8463,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                          if (c.w > 0 && c.h > 0)
                              cmds.push_back(c);
                          texture = src->tempTexture;
-@@ -1978,7 +4354,7 @@
+@@ -1978,7 +4408,7 @@
                      logLimited("texreadback", "texture psm 0x" + std::to_string(tex.psm) + " read back from a render target");
                      std::vector<uint32_t> pages;
                      forEachPage(tex.psm, tex.tbp0, tex.tbw, 0, 0, ew - 1, eh - 1, [&](uint32_t p, bool) {
@@ -8416,7 +8472,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                              pages.push_back(p);
                      });
                      resolvePages(pages);
-@@ -1994,8 +4370,34 @@
+@@ -1994,8 +4424,34 @@
                  setup.indexed = e->indexed;
                  u.texDims[0] = e->w;
                  u.texDims[1] = e->h;
@@ -8452,7 +8508,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      k.fmt = kFmtIndexed;
                      int row = 0;
                      setup.palette = paletteRow(s, row);
-@@ -2006,10 +4408,19 @@
+@@ -2006,10 +4462,19 @@
              }
          }
  
@@ -8474,7 +8530,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          k.atst = ate ? atst : 1u;
          k.afail = afail;
          setup.u.aref = static_cast<float>((ctx.test >> 4) & 0xFFu);
-@@ -2034,11 +4445,38 @@
+@@ -2034,11 +4499,38 @@
              k.dsel = static_cast<uint32_t>((ctx.alpha >> 6) & 3u);
              k.pabe = s.pabe ? 1u : 0u;
              setup.u.fix = static_cast<float>((ctx.alpha >> 32) & 0xFFu);
@@ -8515,7 +8571,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              k.fbmsk = 1;
              k.needDst = 1;
              setup.u.fbmsk = ctx.frame.fbmsk;
-@@ -2047,6 +4485,9 @@
+@@ -2047,6 +4539,9 @@
          setup.u.fogCol[1] = s.fogG;
          setup.u.fogCol[2] = s.fogB;
  
@@ -8525,7 +8581,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (twoPass)
          {
              k.apass = 1;
-@@ -2061,12 +4502,11 @@
+@@ -2061,12 +4556,11 @@
          return true;
      }
  
@@ -8540,7 +8596,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          v.pos[2] = static_cast<float>(std::min(std::max(z, 0.0), setup.zMax) * setup.zScale);
          v.stq[0] = s;
          v.stq[1] = t;
-@@ -2076,21 +4516,117 @@
+@@ -2076,21 +4570,117 @@
          v.col[2] = c.b;
          v.col[3] = c.a;
          v.fog = static_cast<float>(fog);
@@ -8661,7 +8717,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
          const uint32_t n = std::min<uint32_t>(b.vertexCount, 3u);
          for (uint32_t i = 0; i < n; ++i)
-@@ -2102,12 +4638,31 @@
+@@ -2102,12 +4692,31 @@
              maxY = std::max(maxY, y);
          }
          const int bx0 = std::max<int>(static_cast<int>(std::floor(minX)) - 1, ctx.scissor.x0);
@@ -8695,7 +8751,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (isDepthPsm(ctx.frame.psm))
          {
              closeBatch();
-@@ -2128,7 +4683,7 @@
+@@ -2128,7 +4737,7 @@
              // for bilinear), within the texture's extent; the whole extent when coordinates wrap.
              int ew, eh;
              textureExtent(s, ew, eh);
@@ -8704,7 +8760,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              for (uint32_t i = 0; i < n; ++i)
              {
                  const GSVertex &v = b.vertices[i];
-@@ -2144,6 +4699,8 @@
+@@ -2144,6 +4753,8 @@
                      uu = v.s / q * s.textureWidth;
                      vv = v.t / q * s.textureHeight;
                  }
@@ -8713,7 +8769,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                  u0 = std::min(u0, uu);
                  u1 = std::max(u1, uu);
                  v0 = std::min(v0, vv);
-@@ -2151,6 +4708,33 @@
+@@ -2151,6 +4762,33 @@
              }
              int tu0 = static_cast<int>(std::floor(u0)) - 1, tu1 = static_cast<int>(std::ceil(u1)) + 1;
              int tv0 = static_cast<int>(std::floor(v0)) - 1, tv1 = static_cast<int>(std::ceil(v1)) + 1;
@@ -8747,7 +8803,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              if ((ctx.clamp & 3u) != 1u || !std::isfinite(u0) || !std::isfinite(u1))
              {
                  if (tu0 < 0 || tu1 >= ew || (ctx.clamp & 3u) >= 2u || !std::isfinite(u0) || !std::isfinite(u1))
-@@ -2171,12 +4755,16 @@
+@@ -2171,12 +4809,16 @@
              tu1 = std::clamp(tu1, 0, ew - 1);
              tv0 = std::clamp(tv0, 0, eh - 1);
              tv1 = std::clamp(tv1, 0, eh - 1);
@@ -8767,7 +8823,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                                  feedback = true;
                          });
          }
-@@ -2195,10 +4783,67 @@
+@@ -2195,10 +4837,67 @@
              preparedRect[2] = -1;
              preparedRect[3] = -1;
          }
@@ -8838,7 +8894,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (!(bx0 >= preparedRect[0] && by0 >= preparedRect[1] && bx1 <= preparedRect[2] && by1 <= preparedRect[3]))
          {
              if (preparedRect[2] < preparedRect[0])
-@@ -2217,7 +4862,165 @@
+@@ -2217,7 +4916,165 @@
              }
              prepareTargetRect(setup.rt, preparedRect[0], preparedRect[1], preparedRect[2], preparedRect[3], true);
          }
@@ -9004,7 +9060,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const GSVertex &v0 = b.vertices[0];
          const GSVertex &v1 = b.vertices[1];
          const GSVertex &v2 = b.vertices[2];
-@@ -2275,24 +5078,37 @@
+@@ -2275,24 +5132,37 @@
          {
              if (b.vertexCount < 2u)
                  return;
@@ -9047,7 +9103,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              executePending();
      }
  
-@@ -2341,40 +5157,1072 @@
+@@ -2341,40 +5211,1072 @@
  
      // ------------------------------------------------------------------ execution
  
@@ -10126,7 +10182,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                      break;
                  case CmdKind::Copy:
-@@ -2382,7 +6230,7 @@
+@@ -2382,7 +6284,7 @@
                      glActiveTexture(GL_TEXTURE0);
                      glBindTexture(GL_TEXTURE_2D, c.rt->tempTexture);
                      boundTex[0] = c.rt->tempTexture;
@@ -10135,7 +10191,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
                      boundFbo = ~0u;
                      break;
-@@ -2390,7 +6238,7 @@
+@@ -2390,7 +6292,7 @@
                      glBindFramebuffer(GL_FRAMEBUFFER, c.depth->fbo);
                      boundFbo = c.depth->fbo;
                      glEnable(GL_SCISSOR_TEST);
@@ -10144,7 +10200,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      scissorState = -1;
                      glDepthMask(GL_TRUE);
                      depthWriteState = 1;
-@@ -2399,11 +6247,20 @@
+@@ -2399,11 +6301,20 @@
                      break;
                  case CmdKind::Draw:
                  {
@@ -10166,7 +10222,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                          boundFbo = fbo;
                      }
                      if (boundProgram != c.program->program)
-@@ -2413,17 +6270,45 @@
+@@ -2413,17 +6324,45 @@
                      }
                      const Program &p = *c.program;
                      const DrawUniforms &u = c.u;
@@ -10223,7 +10279,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      if (c.texture)
                      {
                          const int unit = c.indexed ? 1 : 0;
-@@ -2434,6 +6319,11 @@
+@@ -2434,6 +6373,11 @@
                              boundTex[unit] = c.texture;
                          }
                      }
@@ -10235,7 +10291,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      if (c.palette && boundTex[2] != c.palette)
                      {
                          glActiveTexture(GL_TEXTURE2);
-@@ -2445,7 +6335,7 @@
+@@ -2445,7 +6389,7 @@
                          glEnable(GL_SCISSOR_TEST);
                          scissorState = 1;
                      }
@@ -10244,7 +10300,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      const bool depthTest = c.depthTest && c.depth;
                      if (depthTestState != static_cast<int>(depthTest))
                      {
-@@ -2468,18 +6358,41 @@
+@@ -2468,18 +6412,41 @@
                              depthWriteState = c.depthWrite;
                          }
                      }
@@ -10289,7 +10345,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
              glDepthMask(GL_TRUE);
              glDisable(GL_SCISSOR_TEST);
-@@ -2491,6 +6404,8 @@
+@@ -2491,6 +6458,8 @@
          cmds.clear();
          verts.clear();
          staging.clear();
@@ -10298,7 +10354,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (!deferredTextures.empty())
          {
              glDeleteTextures(static_cast<GLsizei>(deferredTextures.size()), deferredTextures.data());
-@@ -2503,28 +6418,420 @@
+@@ -2503,28 +6472,420 @@
          }
          retired.clear();
          retiredDepths.clear();
@@ -10723,7 +10779,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const uint64_t dispfb = crt1 ? request.dispfb1 : request.dispfb2;
          const uint64_t display = crt1 ? request.display1 : request.display2;
          const DisplayGeometry geom = decodeDisplayGeometry(display, request.smode2);
-@@ -2535,7 +6842,7 @@
+@@ -2535,7 +6896,7 @@
          int oy = static_cast<int>((dispfb >> 43) & 0x7FFu);
          const uint32_t displayFbp = fbp;
          bool usedPreferred = false;
@@ -10732,7 +10788,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              (request.preferredSource.fbw != 0u || request.preferredSource.fbp != displayFbp))
          {
              if ((request.preferredSource.fbp % 32u) != 0u)
-@@ -2556,55 +6863,69 @@
+@@ -2556,55 +6917,69 @@
              for (auto &t : targets)
                  if (t->basePage == 0u && t->fbw == fbw && t->psm == psm)
                      drawn = true;
@@ -10834,7 +10890,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              slot.renderFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
              glBindFramebuffer(GL_FRAMEBUFFER, 0);
              boundFbo = ~0u;
-@@ -2627,6 +6948,16 @@
+@@ -2627,6 +7002,16 @@
  
      PresentationFrame presentReadback(const GSPresentationRequest &request)
      {
@@ -10851,7 +10907,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          resolveAll();
          statAdd(g_stats.presents);
          return cpu.Present(request);
-@@ -2634,6 +6965,7 @@
+@@ -2634,6 +7019,7 @@
  
      void reset()
      {
@@ -10859,7 +10915,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          closeBatch();
          if (gl)
          {
-@@ -2646,6 +6978,7 @@
+@@ -2646,6 +7032,7 @@
              executePending();
          }
          owner.fill(nullptr);
@@ -10867,7 +10923,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          cpu.Reset();
      }
  };
-@@ -2654,6 +6987,19 @@
+@@ -2654,6 +7041,19 @@
  
  GSGpuBackend::GSGpuBackend() : m(std::make_unique<Impl>()) {}
  
@@ -10887,7 +10943,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  GSGpuBackend::~GSGpuBackend()
  {
      g_active.store(false, std::memory_order_relaxed);
-@@ -2669,6 +7015,10 @@
+@@ -2669,6 +7069,10 @@
  
  void GSGpuBackend::Reset()
  {
@@ -10898,7 +10954,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
      {
          m->cpu.Reset();
-@@ -2679,29 +7029,93 @@
+@@ -2679,29 +7083,93 @@
  
  void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
  {
@@ -10992,7 +11048,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      m->cpu.LoadClut(tex0, texclut);
      const uint64_t h = m->cpu.ClutHash();
      if (h != m->clutHash)
-@@ -2711,8 +7125,86 @@
+@@ -2711,8 +7179,86 @@
      }
  }
  
@@ -11079,7 +11135,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
      {
          m->cpu.BeginTransfer(command);
-@@ -2722,13 +7214,32 @@
+@@ -2722,13 +7268,32 @@
      const auto &b = command.bitbltbuf;
      const auto &p = command.trxpos;
      const int rrw = std::max<int>(command.trxreg.rrw, 1), rrh = std::max<int>(command.trxreg.rrh, 1);
@@ -11114,7 +11170,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          m->xferPsm = b.dpsm;
          m->xferBp = b.dbp;
          m->xferBw = std::max<uint32_t>(b.dbw, 1u);
-@@ -2744,19 +7255,85 @@
+@@ -2744,19 +7309,85 @@
  
  void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -11202,7 +11258,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (m->gl)
          m->closeBatch();
      else
-@@ -2765,22 +7342,120 @@
+@@ -2765,22 +7396,120 @@
  
  void GSGpuBackend::TextureFlush()
  {
@@ -11327,7 +11383,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
          return m->cpu.Present(request);
      return m->present(request);
-@@ -2788,6 +7463,10 @@
+@@ -2788,6 +7517,10 @@
  
  bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
  {
@@ -11338,7 +11394,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
          return m->cpu.ClearFramebuffer(context, rgba);
      m->closeBatch();
-@@ -2796,6 +7475,7 @@
+@@ -2796,6 +7529,7 @@
      const int x0 = context.scissor.x0, y0 = context.scissor.y0;
      const int x1 = std::max<int>(x0, context.scissor.x1), y1 = std::max<int>(y0, context.scissor.y1);
      m->beforeCpuWrite(context.frame.psm, bp, bw, x0, y0, x1, y1);
@@ -11346,7 +11402,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      const bool result = m->cpu.ClearFramebuffer(context, rgba);
      m->markCpuWrite(context.frame.psm, bp, bw, x0, y0, x1, y1);
      return result;
-@@ -2803,22 +7483,31 @@
+@@ -2803,22 +7537,31 @@
  
  uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
  {
@@ -11378,7 +11434,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
      {
          m->cpu.WriteVram(psm, base, bw, x, y, value);
-@@ -2827,12 +7516,17 @@
+@@ -2827,12 +7570,17 @@
      m->closeBatch();
      const uint32_t w = std::max<uint32_t>(bw, 1u);
      m->beforeCpuWrite(static_cast<uint8_t>(psm), base, w, static_cast<int>(x), static_cast<int>(y), static_cast<int>(x), static_cast<int>(y));
@@ -14959,8 +15015,8 @@ diff -urN a/src/lib/ps2_mpeg2_vlc.h b/src/lib/ps2_mpeg2_vlc.h
 \ No newline at end of file
 diff -urN a/src/lib/ps2_overlay.cpp b/src/lib/ps2_overlay.cpp
 --- a/src/lib/ps2_overlay.cpp	1970-01-01 09:00:00
-+++ b/src/lib/ps2_overlay.cpp	2026-12-30 22:59:31
-@@ -0,0 +1,292 @@
++++ b/src/lib/ps2_overlay.cpp	2026-12-31 00:40:23
+@@ -0,0 +1,350 @@
 +#include "runtime/ps2_overlay.h"
 +#include "ps2_host_backend.h"
 +#include "raymath.h"
@@ -14971,11 +15027,20 @@ diff -urN a/src/lib/ps2_overlay.cpp b/src/lib/ps2_overlay.cpp
 +#include <array>
 +#include <chrono>
 +#include <cstdio>
++#include <cstdlib>
 +#include <cstring>
 +#include <filesystem>
 +#include <sstream>
 +#include <string>
 +#include <vector>
++
++#if defined(__linux__)
++#include <fcntl.h>
++#include <linux/input.h>
++#include <sys/ioctl.h>
++#include <sys/time.h>
++#include <unistd.h>
++#endif
 +
 +namespace
 +{
@@ -15107,6 +15172,53 @@ diff -urN a/src/lib/ps2_overlay.cpp b/src/lib/ps2_overlay.cpp
 +            g_clocks.set(g_value[kClock]);
 +    }
 +
++    // PS2X_MENU_KEY=<Linux key code>: the button that opens the menu, on whichever input device has it (a handheld's
++    // own buttons need not be on its pad). Without it, or without such a button, L3 does.
++    struct MenuKey
++    {
++        std::vector<int> devices;
++        int code = 0;
++
++        void find()
++        {
++#if defined(__linux__)
++            const char *key = std::getenv("PS2X_MENU_KEY");
++            code = key ? std::atoi(key) : 0;
++            if (code <= 0 || code > KEY_MAX)
++                return;
++            std::error_code none;
++            for (const auto &entry : std::filesystem::directory_iterator("/dev/input", none))
++            {
++                if (entry.path().filename().string().rfind("event", 0) != 0)
++                    continue;
++                const int fd = open(entry.path().c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++                if (fd < 0)
++                    continue;
++                std::array<uint8_t, KEY_MAX / 8 + 1> has{};
++                if (ioctl(fd, EVIOCGBIT(EV_KEY, has.size()), has.data()) >= 0 && (has[code / 8] >> (code % 8) & 1))
++                    devices.push_back(fd);
++                else
++                    close(fd);
++            }
++            std::fprintf(stderr, "[overlay] menu button: key %d on %zu device(s)%s\n", code, devices.size(), devices.empty() ? ", so L3" : "");
++#endif
++        }
++        bool pressed()
++        {
++            bool down = false;
++#if defined(__linux__)
++            timeval now;
++            gettimeofday(&now, nullptr);
++            for (const int fd : devices)
++                for (input_event e; read(fd, &e, sizeof(e)) == static_cast<ssize_t>(sizeof(e));)
++                    // One from before a pause (the system stops the game for its own menu) is no longer meant.
++                    if (e.type == EV_KEY && e.code == code && e.value == 1 && std::llabs(static_cast<long long>(now.tv_sec) - e.input_event_sec) <= 1)
++                        down = !down;
++#endif
++            return down;
++        }
++    } g_menuKey;
++
 +    bool anyDown()
 +    {
 +        for (int b = GAMEPAD_BUTTON_LEFT_FACE_UP; b <= GAMEPAD_BUTTON_RIGHT_THUMB; ++b)
@@ -15118,7 +15230,7 @@ diff -urN a/src/lib/ps2_overlay.cpp b/src/lib/ps2_overlay.cpp
 +    void input()
 +    {
 +        auto pressed = [](int b) { return IsGamepadButtonPressed(0, b); };
-+        if (pressed(GAMEPAD_BUTTON_LEFT_THUMB))
++        if (g_menuKey.devices.empty() ? pressed(GAMEPAD_BUTTON_LEFT_THUMB) : g_menuKey.pressed())
 +            g_open = !g_open;
 +        else if (g_open)
 +        {
@@ -15179,6 +15291,8 @@ diff -urN a/src/lib/ps2_overlay.cpp b/src/lib/ps2_overlay.cpp
 +    if (!g_hangul)
 +        g_font = GetFontDefault();
 +    g_since = std::chrono::steady_clock::now();
++    g_menuKey.find();
++    g_usesL3.store(g_menuKey.devices.empty());
 +    g_enabled.store(true);
 +}
 +
@@ -15255,7 +15369,7 @@ diff -urN a/src/lib/ps2_overlay.cpp b/src/lib/ps2_overlay.cpp
 +}
 diff -urN a/src/lib/ps2_pad.cpp b/src/lib/ps2_pad.cpp
 --- a/src/lib/ps2_pad.cpp	2026-12-13 05:29:32
-+++ b/src/lib/ps2_pad.cpp	2026-12-23 03:58:47
++++ b/src/lib/ps2_pad.cpp	2026-12-31 00:40:23
 @@ -1,5 +1,6 @@
  #include "runtime/ps2_pad.h"
  #include "ps2_host_backend.h"
@@ -15278,7 +15392,7 @@ diff -urN a/src/lib/ps2_pad.cpp b/src/lib/ps2_pad.cpp
          if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
              clearBit(PAD_SELECT);
 -        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
-+        if (!ps2x::overlay::g_enabled.load(std::memory_order_relaxed) && IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
++        if (!ps2x::overlay::g_usesL3.load(std::memory_order_relaxed) && IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
              clearBit(PAD_L3);
          if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
              clearBit(PAD_R3);
