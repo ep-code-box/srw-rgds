@@ -8,6 +8,10 @@ PS2 슈퍼로봇대전(Z, 알파 2차·3차, OGs, OG 외전, 임팩트)을 Anber
 - `SRW-PORTS.md` 게임별 상태와 고친 것, `SRWZ-RGDS.md`·`RGDS-*.md` 기기와 빌드 메모
 - 게임별 설정과 변환 도구: [SRWZ-native-rgds](https://github.com/ep-code-box/SRWZ-native-rgds)의 `rgds` 가지
 
+## 아직 안 되는 것
+
+이 저장소만 받아서 한 번에 빌드되지는 않습니다. 기기용 sysroot, 런타임 바탕 소스, 한글판 정리본처럼 작성자 컴퓨터에서 만든 중간 재료가 필요하고, 그것을 처음부터 만드는 스크립트는 아직 없습니다. 지금은 참고 자료로 보아 주세요.
+
 ## 바탕이 된 것
 
 - [ran-j/PS2Recomp](https://github.com/ran-j/PS2Recomp) (GPL-3.0): PS2 코드를 C++로 바꾸는 변환기와 런타임
