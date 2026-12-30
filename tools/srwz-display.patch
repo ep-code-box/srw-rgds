@@ -5068,7 +5068,7 @@ diff -urN a/src/lib/gs/gs_frontend.cpp b/src/lib/gs/gs_frontend.cpp
  
 diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
 --- a/src/lib/gs/gs_gpu_backend.cpp	2026-12-13 10:59:34
-+++ b/src/lib/gs/gs_gpu_backend.cpp	2026-12-30 22:11:50
++++ b/src/lib/gs/gs_gpu_backend.cpp	2026-12-30 22:37:17
 @@ -1,5 +1,7 @@
  // GPU GS backend: see gs_gpu_backend.h for the design.
  
@@ -5796,7 +5796,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      struct Vertex
      {
          float pos[3];
-@@ -673,6 +1244,40 @@
+@@ -673,6 +1244,53 @@
          uint64_t lastUse = 0;
      };
  
@@ -5814,13 +5814,26 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
 +            low.assign(static_cast<size_t>(columns) * static_cast<size_t>((h + 15) / 16), 255u);
 +            high.assign(low.size(), 0u);
 +            for (int y = 0; y < h; ++y)
-+                for (int x = 0; x < w; ++x)
++            {
++                const uint32_t *row = rgba + static_cast<size_t>(y) * w;
++                uint8_t *lo = low.data() + static_cast<size_t>(y / 16) * columns;
++                uint8_t *hi = high.data() + static_cast<size_t>(y / 16) * columns;
++                int x = 0;
++#if defined(__aarch64__)
++                for (; x + 16 <= w; x += 16)
 +                {
-+                    const uint8_t a = static_cast<uint8_t>(rgba[static_cast<size_t>(y) * w + x] >> 24);
-+                    const size_t b = static_cast<size_t>(y / 16) * columns + x / 16;
-+                    low[b] = std::min(low[b], a);
-+                    high[b] = std::max(high[b], a);
++                    const uint8x16_t a = vld4q_u8(reinterpret_cast<const uint8_t *>(row + x)).val[3];
++                    lo[x / 16] = std::min(lo[x / 16], vminvq_u8(a));
++                    hi[x / 16] = std::max(hi[x / 16], vmaxvq_u8(a));
 +                }
++#endif
++                for (; x < w; ++x)
++                {
++                    const uint8_t a = static_cast<uint8_t>(row[x] >> 24);
++                    lo[x / 16] = std::min(lo[x / 16], a);
++                    hi[x / 16] = std::max(hi[x / 16], a);
++                }
++            }
 +        }
 +        // Texels x0..x1, y0..y1 (all inside).
 +        void range(int x0, int y0, int x1, int y1, uint32_t &lowest, uint32_t &highest) const
@@ -5837,7 +5850,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      struct TexEntry
      {
          GLuint texture = 0;
-@@ -682,12 +1287,31 @@
+@@ -682,12 +1300,31 @@
          uint64_t stamp = 0;
          uint64_t lastUse = 0;
          size_t bytes = 0;
@@ -5870,7 +5883,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          Copy,
          ClearDepth,
      };
-@@ -702,7 +1326,9 @@
+@@ -702,7 +1339,9 @@
          DrawUniforms u;
          GLuint texture = 0;      // unit 0 (RGBA) or unit 1 (indices)
          bool indexed = false;
@@ -5880,7 +5893,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          GLenum mode = GL_TRIANGLES;
          uint32_t first = 0, count = 0;
          int scissor[4] = {0, 0, 0, 0};
-@@ -713,6 +1339,7 @@
+@@ -713,6 +1352,7 @@
          int x = 0, y = 0, w = 0, h = 0;
          size_t dataOffset = 0;
          float depthValue = 0.0f;
@@ -5888,7 +5901,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      };
  
      // Everything a batch of primitives shares (decided when the batch opens).
-@@ -725,6 +1352,7 @@
+@@ -725,6 +1365,7 @@
          DrawUniforms u;
          GLuint texture = 0;
          bool indexed = false;
@@ -5896,7 +5909,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          GLuint palette = 0;
          GLenum mode = GL_TRIANGLES;
          int scissor[4] = {0, 0, 0, 0};
-@@ -734,7 +1362,12 @@
+@@ -734,7 +1375,12 @@
          double zScale = 1.0, zMax = 0.0;
          int scissorX0 = 0, scissorY0 = 0, scissorX1 = -1, scissorY1 = -1;
          bool feedback = false;
@@ -5909,7 +5922,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      };
  
      // The draw state a batch is keyed by: two primitives with equal keys can share a draw call.
-@@ -816,6 +1449,7 @@
+@@ -816,6 +1462,7 @@
          glFlush();
      }
  
@@ -5917,7 +5930,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      bool Active() noexcept { return g_active.load(std::memory_order_relaxed); }
  
      Stats TakeStats() noexcept
-@@ -830,6 +1464,11 @@
+@@ -830,6 +1477,11 @@
          s.textureTexels = g_stats.textureTexels.exchange(0, std::memory_order_relaxed);
          s.feedbackCopies = g_stats.feedbackCopies.exchange(0, std::memory_order_relaxed);
          s.programs = g_stats.programs.exchange(0, std::memory_order_relaxed);
@@ -5929,7 +5942,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          s.presents = g_stats.presents.exchange(0, std::memory_order_relaxed);
          return s;
      }
-@@ -851,11 +1490,162 @@
+@@ -851,11 +1503,162 @@
      EGLContext context = EGL_NO_CONTEXT;
      bool readbackPresent = false;
      GLuint vao = 0, vbo = 0;
@@ -6094,7 +6107,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      int nextSlot = 0;
  
      // Render targets and depth buffers
-@@ -874,6 +1664,9 @@
+@@ -874,6 +1677,9 @@
      // Textures
      std::unordered_map<uint64_t, TexEntry> textures;
      size_t textureBytes = 0;
@@ -6104,7 +6117,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      std::array<GLuint, 3> paletteAtlas{};
      int atlasIndex = 0;
      int atlasRow = 0;
-@@ -887,20 +1680,55 @@
+@@ -887,20 +1693,55 @@
      // page is compared with its last known contents and counts as written only if it changed.
      std::vector<uint8_t> shadow;
      std::array<uint8_t, kPages> pending{};
@@ -6161,7 +6174,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      bool twoPass = false;
  
      // State cache (valid only inside execute)
-@@ -909,9 +1737,20 @@
+@@ -909,9 +1750,20 @@
  
      // Transfers
      bool xferWrites = false;
@@ -6182,7 +6195,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  
      // ------------------------------------------------------------------ GL setup
  
-@@ -1016,6 +1855,8 @@
+@@ -1016,6 +1868,8 @@
              const char *e = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
              if (e && std::strcmp(e, "GL_EXT_shader_framebuffer_fetch") == 0)
                  fetch = true;
@@ -6191,7 +6204,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          }
          if (!fetch)
          {
-@@ -1025,6 +1866,13 @@
+@@ -1025,6 +1879,13 @@
  
          std::string log;
          vertexShader = compileShader(GL_VERTEX_SHADER, kVertexShader, log);
@@ -6205,7 +6218,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          GLuint bvs = compileShader(GL_VERTEX_SHADER, kBlitVertexShader, log);
          GLuint bfs = compileShader(GL_FRAGMENT_SHADER, kBlitFragmentShader, log);
          if (!vertexShader || !bvs || !bfs)
-@@ -1032,17 +1880,48 @@
+@@ -1032,17 +1893,48 @@
              why = "shader compile failed: " + log;
              return false;
          }
@@ -6261,7 +6274,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  
          // Compile one ordinary program now so a broken driver shows here, not mid-game.
          ShaderKey probe;
-@@ -1054,12 +1933,27 @@
+@@ -1054,12 +1946,27 @@
              why = "draw program failed to build";
              return false;
          }
@@ -6293,7 +6306,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          glEnableVertexAttribArray(0);
          glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void *>(offsetof(Vertex, pos)));
          glEnableVertexAttribArray(1);
-@@ -1068,6 +1962,7 @@
+@@ -1068,6 +1975,7 @@
          glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(Vertex), reinterpret_cast<void *>(offsetof(Vertex, col)));
          glEnableVertexAttribArray(3);
          glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void *>(offsetof(Vertex, fog)));
@@ -6301,7 +6314,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  
          glGenTextures(3, paletteAtlas.data());
          for (GLuint t : paletteAtlas)
-@@ -1077,6 +1972,10 @@
+@@ -1077,6 +1985,10 @@
              setNearest();
          }
          atlasRows.assign(256, {});
@@ -6312,7 +6325,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          glPixelStorei(GL_PACK_ALIGNMENT, 1);
          glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
          glDisable(GL_DITHER);
-@@ -1117,49 +2016,139 @@
+@@ -1117,49 +2029,139 @@
          }
          const char *present = std::getenv("PS2X_GS_GPU_PRESENT");
          const char *dump = std::getenv("PS2X_GS_DUMP");
@@ -6457,7 +6470,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              glDeleteShader(fs);
          }
          statAdd(g_stats.programs);
-@@ -1175,10 +2164,13 @@
+@@ -1175,10 +2177,13 @@
          glUniform1i(glGetUniformLocation(p.program, "u_idx"), 1);
          glUniform1i(glGetUniformLocation(p.program, "u_pal"), 2);
          p.uTexSize = glGetUniformLocation(p.program, "u_texSize");
@@ -6471,7 +6484,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          p.uTexa = glGetUniformLocation(p.program, "u_texa");
          p.uPalRow = glGetUniformLocation(p.program, "u_palRow");
          p.uFogCol = glGetUniformLocation(p.program, "u_fogCol");
-@@ -1197,6 +2189,53 @@
+@@ -1197,6 +2202,53 @@
              deferredTextures.push_back(t);
      }
  
@@ -6525,7 +6538,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      RenderTarget *getTarget(uint32_t fbp, uint32_t fbw, uint8_t psm)
      {
          fbp %= kPages;
-@@ -1237,7 +2276,7 @@
+@@ -1237,7 +2289,7 @@
          t->lastUse = ++useCounter;
          glGenTextures(1, &t->texture);
          glBindTexture(GL_TEXTURE_2D, t->texture);
@@ -6534,7 +6547,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          setNearest();
          glGenFramebuffers(1, &t->readFbo);
          glBindFramebuffer(GL_FRAMEBUFFER, t->readFbo);
-@@ -1248,6 +2287,8 @@
+@@ -1248,6 +2300,8 @@
          return targets.back().get();
      }
  
@@ -6543,7 +6556,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      void retireTarget(RenderTarget *t)
      {
          // Pending commands may draw into it or build an FBO for it: run them while it exists
-@@ -1299,7 +2340,9 @@
+@@ -1299,7 +2353,9 @@
          const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
          if (status != GL_FRAMEBUFFER_COMPLETE)
              logLimited("fbo", "framebuffer incomplete (0x" + std::to_string(status) + ")");
@@ -6554,7 +6567,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          fbos[k] = fbo;
          return fbo;
      }
-@@ -1349,7 +2392,7 @@
+@@ -1349,7 +2405,7 @@
          d->lastUse = ++useCounter;
          glGenTextures(1, &d->texture);
          glBindTexture(GL_TEXTURE_2D, d->texture);
@@ -6563,7 +6576,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          setNearest();
          glGenFramebuffers(1, &d->fbo);
          glBindFramebuffer(GL_FRAMEBUFFER, d->fbo);
-@@ -1366,10 +2409,436 @@
+@@ -1366,10 +2422,436 @@
      }
      std::vector<std::unique_ptr<DepthBuffer>> retiredDepths;
  
@@ -7001,7 +7014,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      {
          bool any = false;
          for (uint32_t p : pages)
-@@ -1377,48 +2846,67 @@
+@@ -1377,48 +2859,67 @@
                  any = true;
          if (!any)
              return;
@@ -7077,7 +7090,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          std::vector<uint32_t> pages;
          for (uint32_t p = 0; p < kPages; ++p)
              if (owner[p])
-@@ -1426,25 +2914,62 @@
+@@ -1426,25 +2927,62 @@
          resolvePages(pages);
      }
  
@@ -7146,7 +7159,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              {
                  owner[p] = nullptr; // the target's copy is no longer current: count as changed
                  force[p] = 1;
-@@ -1455,10 +2980,30 @@
+@@ -1455,10 +2993,30 @@
          resolvePages(partial);
      }
  
@@ -7178,7 +7191,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      }
  
      void settleWrites()
-@@ -1466,22 +3011,53 @@
+@@ -1466,22 +3024,53 @@
          if (!anyPending)
              return;
          anyPending = false;
@@ -7235,7 +7248,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              writeStamp[p] = s;
          }
      }
-@@ -1499,6 +3075,7 @@
+@@ -1499,6 +3088,7 @@
              return;
          std::vector<uint32_t> foreign;
          std::vector<uint32_t> pages;
@@ -7243,7 +7256,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const uint32_t pr0 = static_cast<uint32_t>(y0) / t->pageH, pr1 = static_cast<uint32_t>(y1) / t->pageH;
          const uint32_t pc0 = static_cast<uint32_t>(x0) / t->pageW, pc1 = static_cast<uint32_t>(x1) / t->pageW;
          for (uint32_t pr = pr0; pr <= pr1; ++pr)
-@@ -1506,7 +3083,20 @@
+@@ -1506,7 +3096,20 @@
              {
                  const uint32_t p = (t->basePage + pr * t->pagesPerRow + pc) % kPages;
                  if (owner[p] == t)
@@ -7264,7 +7277,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                  if (owner[p])
                      foreign.push_back(p);
                  pages.push_back(p);
-@@ -1514,7 +3104,13 @@
+@@ -1514,7 +3117,13 @@
          if (pages.empty())
              return;
          if (!foreign.empty())
@@ -7278,7 +7291,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          for (uint32_t p : pages)
          {
              if (cpuStamp[p] > t->sync[p])
-@@ -1523,10 +3119,107 @@
+@@ -1523,10 +3132,107 @@
                  t->sync[p] = cpuStamp[p];
              }
              if (write)
@@ -7386,7 +7399,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      // Records a copy of one page of local memory into the target.
      void uploadPage(RenderTarget *t, uint32_t p)
      {
-@@ -1536,19 +3229,45 @@
+@@ -1536,19 +3242,45 @@
          const ReadFn read = readFnFor(t->psm);
          if (!read)
              return;
@@ -7436,7 +7449,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          Cmd c;
          c.kind = CmdKind::Upload;
          c.rt = t;
-@@ -1563,6 +3282,301 @@
+@@ -1563,6 +3295,301 @@
  
      // ------------------------------------------------------------------ textures
  
@@ -7738,7 +7751,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      struct DecodeJob
      {
          uint8_t *vram;
-@@ -1573,15 +3587,65 @@
+@@ -1573,15 +3600,65 @@
          GSTexaReg texa;
          uint8_t *indices;
          uint32_t *rgba;
@@ -7805,7 +7818,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                  const size_t i = static_cast<size_t>(v) * j.w + u;
                  if (j.indices)
                      j.indices[i] = static_cast<uint8_t>(raw);
-@@ -1592,6 +3656,80 @@
+@@ -1592,6 +3669,80 @@
              }
      }
  
@@ -7886,7 +7899,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      // The texture decoded from local memory (indices or RGBA), cached while its pages are not
      // written.
      TexEntry *decodedTexture(const GSDrawState &state)
-@@ -1620,14 +3758,53 @@
+@@ -1620,14 +3771,53 @@
                      newest = writeStamp[p];
                      whyPage = p;
                  }
@@ -7943,7 +7956,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              textures.erase(it);
          }
  
-@@ -1635,6 +3812,16 @@
+@@ -1635,6 +3825,16 @@
          constexpr size_t kBudget = 128u << 20;
          constexpr size_t kMaxEntries = 512;
          const size_t bytes = static_cast<size_t>(w) * h * (indexed ? 1u : 4u);
@@ -7960,7 +7973,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          while (!textures.empty() && (textureBytes + bytes > kBudget || textures.size() >= kMaxEntries))
          {
              auto oldest = textures.end();
-@@ -1644,10 +3831,11 @@
+@@ -1644,10 +3844,11 @@
              if (oldest == textures.end())
                  break;
              textureBytes -= oldest->second.bytes;
@@ -7973,7 +7986,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          {
              char line[160];
              std::snprintf(line, sizeof(line), "texture decode (%s%s%u): tbp=%u tbw=%u psm=0x%x %dx%d", why,
-@@ -1658,39 +3846,117 @@
+@@ -1658,39 +3859,117 @@
                  logLimited("texnew", line, 40);
          }
          TexEntry e;
@@ -8106,7 +8119,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          statAdd(g_stats.textureDecodes);
          statAdd(g_stats.textureTexels, static_cast<uint64_t>(w) * h);
          textureBytes += bytes;
-@@ -1734,29 +4000,42 @@
+@@ -1734,29 +4013,42 @@
      }
  
      // A render target that holds the texture in a format the shader can sample directly.
@@ -8157,7 +8170,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      }
  
      // ------------------------------------------------------------------ batches
-@@ -1771,7 +4050,7 @@
+@@ -1771,7 +4063,7 @@
          {
          case GS_PRIM_LINE:
          case GS_PRIM_LINESTRIP:
@@ -8166,7 +8179,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              break;
          case GS_PRIM_POINT:
              primClass = 3;
-@@ -1811,6 +4090,44 @@
+@@ -1811,6 +4103,44 @@
          return k;
      }
  
@@ -8211,7 +8224,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      void closeBatch()
      {
          if (!open)
-@@ -1819,6 +4136,19 @@
+@@ -1819,6 +4149,19 @@
          const uint32_t count = static_cast<uint32_t>(verts.size()) - batchFirst;
          if (count == 0 || !setup.program)
              return;
@@ -8231,7 +8244,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          Cmd c;
          c.kind = CmdKind::Draw;
          c.rt = setup.rt;
-@@ -1827,7 +4157,9 @@
+@@ -1827,7 +4170,9 @@
          c.u = setup.u;
          c.texture = setup.texture;
          c.indexed = setup.indexed;
@@ -8241,7 +8254,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          c.mode = setup.mode;
          c.first = batchFirst;
          c.count = count;
-@@ -1836,6 +4168,11 @@
+@@ -1836,6 +4181,11 @@
          c.depthWrite = setup.depthWrite;
          c.depthFunc = setup.depthFunc;
          std::memcpy(c.colorMask, setup.colorMask, sizeof(c.colorMask));
@@ -8253,7 +8266,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          cmds.push_back(c);
          if (twoPass && setup.program2)
          {
-@@ -1851,12 +4188,20 @@
+@@ -1851,12 +4201,20 @@
          const GSDrawState &s = b.state;
          const GSContext &ctx = s.context;
          setup = BatchSetup{};
@@ -8276,7 +8289,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const bool ztest = ztst >= 2u;
          if (zwrite || ztest)
          {
-@@ -1899,7 +4244,9 @@
+@@ -1899,7 +4257,9 @@
          k.fge = s.prim.fge ? 1u : 0u;
          k.rtfmt = ctx.frame.psm == GS_PSM_CT24 ? 1u : ((ctx.frame.psm == GS_PSM_CT16 || ctx.frame.psm == GS_PSM_CT16S) ? 2u : 0u);
          const uint64_t primClass = (key.w[2] >> 26) & 3u;
@@ -8287,7 +8300,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (k.rtfmt == 1u)
              setup.colorMask[3] = false;
  
-@@ -1925,11 +4272,13 @@
+@@ -1925,11 +4285,13 @@
              u.texa[0] = s.texa.ta0;
              u.texa[1] = s.texa.ta1;
              u.texa[2] = s.texa.aem ? 1.0f : 0.0f;
@@ -8302,7 +8315,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      gpuPages = true;
              });
              bool done = false;
-@@ -1940,7 +4289,18 @@
+@@ -1940,7 +4302,18 @@
                  RenderTarget *src = textureTarget(tex, ew, eh, ox, oy, fmt);
                  if (src)
                  {
@@ -8322,7 +8335,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      GLuint texture = src->texture;
                      if (src == rt)
                      {
-@@ -1949,16 +4309,16 @@
+@@ -1949,16 +4322,16 @@
                          {
                              glGenTextures(1, &src->tempTexture);
                              glBindTexture(GL_TEXTURE_2D, src->tempTexture);
@@ -8344,7 +8357,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                          if (c.w > 0 && c.h > 0)
                              cmds.push_back(c);
                          texture = src->tempTexture;
-@@ -1978,7 +4338,7 @@
+@@ -1978,7 +4351,7 @@
                      logLimited("texreadback", "texture psm 0x" + std::to_string(tex.psm) + " read back from a render target");
                      std::vector<uint32_t> pages;
                      forEachPage(tex.psm, tex.tbp0, tex.tbw, 0, 0, ew - 1, eh - 1, [&](uint32_t p, bool) {
@@ -8353,7 +8366,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                              pages.push_back(p);
                      });
                      resolvePages(pages);
-@@ -1994,8 +4354,34 @@
+@@ -1994,8 +4367,34 @@
                  setup.indexed = e->indexed;
                  u.texDims[0] = e->w;
                  u.texDims[1] = e->h;
@@ -8389,7 +8402,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      k.fmt = kFmtIndexed;
                      int row = 0;
                      setup.palette = paletteRow(s, row);
-@@ -2006,10 +4392,19 @@
+@@ -2006,10 +4405,19 @@
              }
          }
  
@@ -8411,7 +8424,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          k.atst = ate ? atst : 1u;
          k.afail = afail;
          setup.u.aref = static_cast<float>((ctx.test >> 4) & 0xFFu);
-@@ -2034,11 +4429,38 @@
+@@ -2034,11 +4442,38 @@
              k.dsel = static_cast<uint32_t>((ctx.alpha >> 6) & 3u);
              k.pabe = s.pabe ? 1u : 0u;
              setup.u.fix = static_cast<float>((ctx.alpha >> 32) & 0xFFu);
@@ -8452,7 +8465,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              k.fbmsk = 1;
              k.needDst = 1;
              setup.u.fbmsk = ctx.frame.fbmsk;
-@@ -2047,6 +4469,9 @@
+@@ -2047,6 +4482,9 @@
          setup.u.fogCol[1] = s.fogG;
          setup.u.fogCol[2] = s.fogB;
  
@@ -8462,7 +8475,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (twoPass)
          {
              k.apass = 1;
-@@ -2061,12 +4486,11 @@
+@@ -2061,12 +4499,11 @@
          return true;
      }
  
@@ -8477,7 +8490,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          v.pos[2] = static_cast<float>(std::min(std::max(z, 0.0), setup.zMax) * setup.zScale);
          v.stq[0] = s;
          v.stq[1] = t;
-@@ -2076,21 +4500,117 @@
+@@ -2076,21 +4513,117 @@
          v.col[2] = c.b;
          v.col[3] = c.a;
          v.fog = static_cast<float>(fog);
@@ -8598,7 +8611,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
          const uint32_t n = std::min<uint32_t>(b.vertexCount, 3u);
          for (uint32_t i = 0; i < n; ++i)
-@@ -2102,12 +4622,31 @@
+@@ -2102,12 +4635,31 @@
              maxY = std::max(maxY, y);
          }
          const int bx0 = std::max<int>(static_cast<int>(std::floor(minX)) - 1, ctx.scissor.x0);
@@ -8632,7 +8645,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (isDepthPsm(ctx.frame.psm))
          {
              closeBatch();
-@@ -2128,7 +4667,7 @@
+@@ -2128,7 +4680,7 @@
              // for bilinear), within the texture's extent; the whole extent when coordinates wrap.
              int ew, eh;
              textureExtent(s, ew, eh);
@@ -8641,7 +8654,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              for (uint32_t i = 0; i < n; ++i)
              {
                  const GSVertex &v = b.vertices[i];
-@@ -2144,6 +4683,8 @@
+@@ -2144,6 +4696,8 @@
                      uu = v.s / q * s.textureWidth;
                      vv = v.t / q * s.textureHeight;
                  }
@@ -8650,7 +8663,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                  u0 = std::min(u0, uu);
                  u1 = std::max(u1, uu);
                  v0 = std::min(v0, vv);
-@@ -2151,6 +4692,33 @@
+@@ -2151,6 +4705,33 @@
              }
              int tu0 = static_cast<int>(std::floor(u0)) - 1, tu1 = static_cast<int>(std::ceil(u1)) + 1;
              int tv0 = static_cast<int>(std::floor(v0)) - 1, tv1 = static_cast<int>(std::ceil(v1)) + 1;
@@ -8684,7 +8697,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              if ((ctx.clamp & 3u) != 1u || !std::isfinite(u0) || !std::isfinite(u1))
              {
                  if (tu0 < 0 || tu1 >= ew || (ctx.clamp & 3u) >= 2u || !std::isfinite(u0) || !std::isfinite(u1))
-@@ -2171,12 +4739,16 @@
+@@ -2171,12 +4752,16 @@
              tu1 = std::clamp(tu1, 0, ew - 1);
              tv0 = std::clamp(tv0, 0, eh - 1);
              tv1 = std::clamp(tv1, 0, eh - 1);
@@ -8704,7 +8717,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                                  feedback = true;
                          });
          }
-@@ -2195,10 +4767,67 @@
+@@ -2195,10 +4780,67 @@
              preparedRect[2] = -1;
              preparedRect[3] = -1;
          }
@@ -8775,7 +8788,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (!(bx0 >= preparedRect[0] && by0 >= preparedRect[1] && bx1 <= preparedRect[2] && by1 <= preparedRect[3]))
          {
              if (preparedRect[2] < preparedRect[0])
-@@ -2217,7 +4846,165 @@
+@@ -2217,7 +4859,165 @@
              }
              prepareTargetRect(setup.rt, preparedRect[0], preparedRect[1], preparedRect[2], preparedRect[3], true);
          }
@@ -8941,7 +8954,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const GSVertex &v0 = b.vertices[0];
          const GSVertex &v1 = b.vertices[1];
          const GSVertex &v2 = b.vertices[2];
-@@ -2275,24 +5062,37 @@
+@@ -2275,24 +5075,37 @@
          {
              if (b.vertexCount < 2u)
                  return;
@@ -8984,7 +8997,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              executePending();
      }
  
-@@ -2341,40 +5141,1072 @@
+@@ -2341,40 +5154,1072 @@
  
      // ------------------------------------------------------------------ execution
  
@@ -10063,7 +10076,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                      break;
                  case CmdKind::Copy:
-@@ -2382,7 +6214,7 @@
+@@ -2382,7 +6227,7 @@
                      glActiveTexture(GL_TEXTURE0);
                      glBindTexture(GL_TEXTURE_2D, c.rt->tempTexture);
                      boundTex[0] = c.rt->tempTexture;
@@ -10072,7 +10085,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
                      boundFbo = ~0u;
                      break;
-@@ -2390,7 +6222,7 @@
+@@ -2390,7 +6235,7 @@
                      glBindFramebuffer(GL_FRAMEBUFFER, c.depth->fbo);
                      boundFbo = c.depth->fbo;
                      glEnable(GL_SCISSOR_TEST);
@@ -10081,7 +10094,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      scissorState = -1;
                      glDepthMask(GL_TRUE);
                      depthWriteState = 1;
-@@ -2399,11 +6231,20 @@
+@@ -2399,11 +6244,20 @@
                      break;
                  case CmdKind::Draw:
                  {
@@ -10103,7 +10116,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                          boundFbo = fbo;
                      }
                      if (boundProgram != c.program->program)
-@@ -2413,17 +6254,45 @@
+@@ -2413,17 +6267,45 @@
                      }
                      const Program &p = *c.program;
                      const DrawUniforms &u = c.u;
@@ -10160,7 +10173,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      if (c.texture)
                      {
                          const int unit = c.indexed ? 1 : 0;
-@@ -2434,6 +6303,11 @@
+@@ -2434,6 +6316,11 @@
                              boundTex[unit] = c.texture;
                          }
                      }
@@ -10172,7 +10185,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      if (c.palette && boundTex[2] != c.palette)
                      {
                          glActiveTexture(GL_TEXTURE2);
-@@ -2445,7 +6319,7 @@
+@@ -2445,7 +6332,7 @@
                          glEnable(GL_SCISSOR_TEST);
                          scissorState = 1;
                      }
@@ -10181,7 +10194,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      const bool depthTest = c.depthTest && c.depth;
                      if (depthTestState != static_cast<int>(depthTest))
                      {
-@@ -2468,18 +6342,41 @@
+@@ -2468,18 +6355,41 @@
                              depthWriteState = c.depthWrite;
                          }
                      }
@@ -10226,7 +10239,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
              glDepthMask(GL_TRUE);
              glDisable(GL_SCISSOR_TEST);
-@@ -2491,6 +6388,8 @@
+@@ -2491,6 +6401,8 @@
          cmds.clear();
          verts.clear();
          staging.clear();
@@ -10235,7 +10248,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (!deferredTextures.empty())
          {
              glDeleteTextures(static_cast<GLsizei>(deferredTextures.size()), deferredTextures.data());
-@@ -2503,28 +6402,386 @@
+@@ -2503,28 +6415,386 @@
          }
          retired.clear();
          retiredDepths.clear();
@@ -10626,7 +10639,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const uint64_t dispfb = crt1 ? request.dispfb1 : request.dispfb2;
          const uint64_t display = crt1 ? request.display1 : request.display2;
          const DisplayGeometry geom = decodeDisplayGeometry(display, request.smode2);
-@@ -2535,7 +6792,7 @@
+@@ -2535,7 +6805,7 @@
          int oy = static_cast<int>((dispfb >> 43) & 0x7FFu);
          const uint32_t displayFbp = fbp;
          bool usedPreferred = false;
@@ -10635,7 +10648,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              (request.preferredSource.fbw != 0u || request.preferredSource.fbp != displayFbp))
          {
              if ((request.preferredSource.fbp % 32u) != 0u)
-@@ -2556,55 +6813,69 @@
+@@ -2556,55 +6826,69 @@
              for (auto &t : targets)
                  if (t->basePage == 0u && t->fbw == fbw && t->psm == psm)
                      drawn = true;
@@ -10737,7 +10750,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              slot.renderFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
              glBindFramebuffer(GL_FRAMEBUFFER, 0);
              boundFbo = ~0u;
-@@ -2627,6 +6898,16 @@
+@@ -2627,6 +6911,16 @@
  
      PresentationFrame presentReadback(const GSPresentationRequest &request)
      {
@@ -10754,7 +10767,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          resolveAll();
          statAdd(g_stats.presents);
          return cpu.Present(request);
-@@ -2634,6 +6915,7 @@
+@@ -2634,6 +6928,7 @@
  
      void reset()
      {
@@ -10762,7 +10775,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          closeBatch();
          if (gl)
          {
-@@ -2646,6 +6928,7 @@
+@@ -2646,6 +6941,7 @@
              executePending();
          }
          owner.fill(nullptr);
@@ -10770,7 +10783,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          cpu.Reset();
      }
  };
-@@ -2654,6 +6937,19 @@
+@@ -2654,6 +6950,19 @@
  
  GSGpuBackend::GSGpuBackend() : m(std::make_unique<Impl>()) {}
  
@@ -10790,7 +10803,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  GSGpuBackend::~GSGpuBackend()
  {
      g_active.store(false, std::memory_order_relaxed);
-@@ -2669,6 +6965,10 @@
+@@ -2669,6 +6978,10 @@
  
  void GSGpuBackend::Reset()
  {
@@ -10801,7 +10814,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
      {
          m->cpu.Reset();
-@@ -2679,29 +6979,93 @@
+@@ -2679,29 +6992,93 @@
  
  void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
  {
@@ -10895,7 +10908,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      m->cpu.LoadClut(tex0, texclut);
      const uint64_t h = m->cpu.ClutHash();
      if (h != m->clutHash)
-@@ -2711,8 +7075,86 @@
+@@ -2711,8 +7088,86 @@
      }
  }
  
@@ -10982,7 +10995,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
      {
          m->cpu.BeginTransfer(command);
-@@ -2722,13 +7164,32 @@
+@@ -2722,13 +7177,32 @@
      const auto &b = command.bitbltbuf;
      const auto &p = command.trxpos;
      const int rrw = std::max<int>(command.trxreg.rrw, 1), rrh = std::max<int>(command.trxreg.rrh, 1);
@@ -11017,7 +11030,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          m->xferPsm = b.dpsm;
          m->xferBp = b.dbp;
          m->xferBw = std::max<uint32_t>(b.dbw, 1u);
-@@ -2744,19 +7205,85 @@
+@@ -2744,19 +7218,85 @@
  
  void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -11105,7 +11118,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (m->gl)
          m->closeBatch();
      else
-@@ -2765,22 +7292,120 @@
+@@ -2765,22 +7305,120 @@
  
  void GSGpuBackend::TextureFlush()
  {
@@ -11230,7 +11243,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
          return m->cpu.Present(request);
      return m->present(request);
-@@ -2788,6 +7413,10 @@
+@@ -2788,6 +7426,10 @@
  
  bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
  {
@@ -11241,7 +11254,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
          return m->cpu.ClearFramebuffer(context, rgba);
      m->closeBatch();
-@@ -2796,6 +7425,7 @@
+@@ -2796,6 +7438,7 @@
      const int x0 = context.scissor.x0, y0 = context.scissor.y0;
      const int x1 = std::max<int>(x0, context.scissor.x1), y1 = std::max<int>(y0, context.scissor.y1);
      m->beforeCpuWrite(context.frame.psm, bp, bw, x0, y0, x1, y1);
@@ -11249,7 +11262,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      const bool result = m->cpu.ClearFramebuffer(context, rgba);
      m->markCpuWrite(context.frame.psm, bp, bw, x0, y0, x1, y1);
      return result;
-@@ -2803,22 +7433,31 @@
+@@ -2803,22 +7446,31 @@
  
  uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
  {
@@ -11281,7 +11294,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
      {
          m->cpu.WriteVram(psm, base, bw, x, y, value);
-@@ -2827,12 +7466,17 @@
+@@ -2827,12 +7479,17 @@
      m->closeBatch();
      const uint32_t w = std::max<uint32_t>(bw, 1u);
      m->beforeCpuWrite(static_cast<uint8_t>(psm), base, w, static_cast<int>(x), static_cast<int>(y), static_cast<int>(x), static_cast<int>(y));
