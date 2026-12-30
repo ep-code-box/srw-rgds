@@ -793,8 +793,8 @@ diff -urN a/include/runtime/gs/gs_frontend.h b/include/runtime/gs/gs_frontend.h
      uint32_t m_hostPresentationGpuTexture = 0;
 diff -urN a/include/runtime/gs/gs_gpu_backend.h b/include/runtime/gs/gs_gpu_backend.h
 --- a/include/runtime/gs/gs_gpu_backend.h	2026-12-13 09:47:07
-+++ b/include/runtime/gs/gs_gpu_backend.h	2026-12-30 14:13:47
-@@ -67,10 +67,12 @@
++++ b/include/runtime/gs/gs_gpu_backend.h	2026-12-30 22:59:31
+@@ -67,10 +67,13 @@
          uint64_t textureTexels = 0;
          uint64_t feedbackCopies = 0;
          uint64_t programs = 0;     // shader programs compiled
@@ -804,11 +804,12 @@ diff -urN a/include/runtime/gs/gs_gpu_backend.h b/include/runtime/gs/gs_gpu_back
      };
      bool Active() noexcept; // a GPU backend draws (not passing through to the CPU backend)
      Stats TakeStats() noexcept;
++    void DescribeNextPicture(uint64_t tick) noexcept; // to the log: what fills the screen in one picture
 +    uint64_t InPlacePictures() noexcept; // drawn over the buffer on show, by games that do not flip
  }
  
  class GSGpuBackend final : public GSRasterBackend
-@@ -85,7 +87,10 @@
+@@ -85,7 +88,10 @@
      void Reset() override;
  
      void Submit(const GSPrimitiveBatch &batch) override;
@@ -819,7 +820,7 @@ diff -urN a/include/runtime/gs/gs_gpu_backend.h b/include/runtime/gs/gs_gpu_back
  
      void BeginTransfer(const GSTransferCommand &command) override;
      void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
-@@ -93,6 +98,7 @@
+@@ -93,6 +99,7 @@
      void Flush() override;
      void TextureFlush() override;
      void Sync(GSSyncReason reason) override;
@@ -827,7 +828,7 @@ diff -urN a/include/runtime/gs/gs_gpu_backend.h b/include/runtime/gs/gs_gpu_back
      PresentationFrame Present(const GSPresentationRequest &request) override;
  
      bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
-@@ -103,6 +109,12 @@
+@@ -103,6 +110,12 @@
      void SnapshotVram(std::vector<uint8_t> &out) const override;
      GSTransferSnapshot GetTransferSnapshot() const override;
  
@@ -1406,6 +1407,38 @@ diff -urN a/include/runtime/ps2_spu2_output.h b/include/runtime/ps2_spu2_output.
  
      private:
          Spu2Output() = default;
+diff -urN a/include/runtime/ps2_thread_priority.h b/include/runtime/ps2_thread_priority.h
+--- a/include/runtime/ps2_thread_priority.h	1970-01-01 09:00:00
++++ b/include/runtime/ps2_thread_priority.h	2026-12-30 22:59:31
+@@ -0,0 +1,28 @@
++#pragma once
++
++// Threads with a deadline (the one that shows the picture, the sound callback) go before the ones that
++// only work: on four small cores with seven busy threads they are late otherwise.
++// PS2X_THREAD_PRIORITY=0: all alike.
++
++#include <cstdlib>
++#include <cstring>
++#if defined(__linux__)
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
++
++namespace ps2x::threads
++{
++    // The calling thread's nice value; without the right to raise it nothing happens.
++    inline void raise(int nice) noexcept
++    {
++#if defined(__linux__)
++        const char *v = std::getenv("PS2X_THREAD_PRIORITY");
++        if (!v || std::strcmp(v, "0") != 0)
++            (void)setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), nice);
++#else
++        (void)nice;
++#endif
++    }
++}
 diff -urN a/include/runtime/ps2_vif_thread.h b/include/runtime/ps2_vif_thread.h
 --- a/include/runtime/ps2_vif_thread.h	1970-01-01 09:00:00
 +++ b/include/runtime/ps2_vif_thread.h	2026-12-30 15:18:04
@@ -1754,7 +1787,7 @@ diff -urN a/src/drm_keep_maps.cpp b/src/drm_keep_maps.cpp
 +#endif
 diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
 --- a/src/lib/Kernel/EeScheduler.cpp	2026-12-13 05:29:32
-+++ b/src/lib/Kernel/EeScheduler.cpp	2026-12-30 19:04:02
++++ b/src/lib/Kernel/EeScheduler.cpp	2026-12-30 22:59:31
 @@ -1,4 +1,6 @@
 -#include "runtime/ee_scheduler.h"
 +#include "runtime/ps2_slow_clock.h"
@@ -1808,7 +1841,21 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
                  continue;
              }
              {
-@@ -610,11 +629,26 @@
+@@ -424,8 +443,11 @@
+                 {
+                     ++s_lines;
+                     std::cerr << "[ee:thread-end] thread " << running->id
+-                              << " reached pc 0 (no ExitThread): dormant\n"
+-                              << m_runtime.crashGuestReport() << std::flush;
++                              << " reached pc 0 (no ExitThread): dormant\n";
++                    // Its first function came to its end: that is how many threads finish.
++                    if (getRegU32(&running->context, 31) != 0u)
++                        std::cerr << m_runtime.crashGuestReport();
++                    std::cerr << std::flush;
+                 }
+             }
+             makeDormant(*running);
+@@ -610,11 +632,26 @@
      m_eventCv.notify_one();
  }
  
@@ -1839,7 +1886,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
      const bool due = checkpointDueNow(cycles);
      if (due)
      {
-@@ -737,8 +771,14 @@
+@@ -737,8 +774,14 @@
      // comes back here (the guard above makes that a no-op).
      if (m_eeCycle > m_iopSyncedCycle)
      {
@@ -1855,7 +1902,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
          ++m_batchStats.iopRuns;
          m_runtime.advanceIopEeCycles(iopCycles);
      }
-@@ -764,6 +804,77 @@
+@@ -764,6 +807,77 @@
      m_flushingDeferred = false;
  }
  
@@ -1933,7 +1980,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
  void EeScheduler::catchUpToHostClock() noexcept
  {
      // Guest time otherwise advances only by the fixed charges per call and loop edge.
-@@ -793,6 +904,23 @@
+@@ -793,6 +907,23 @@
          return;
      }
      uint64_t behind = hostCycle - m_eeCycle;
@@ -1957,7 +2004,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
      // Beyond this the host is taken to have stalled and the excess is dropped. While fast-
      // forwarding the limit scales with the factor, so a long synchronous runtime call at x4
      // (100 ms host = 400 ms guest) is carried, not mistaken for a stall. 1x: unchanged.
-@@ -816,6 +944,7 @@
+@@ -816,6 +947,7 @@
          behind = ps2x::ff::settings().catchUpCapCycles;
      }
      m_eeCycle += behind;
@@ -1965,7 +2012,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
      if (ps2x::pace::enabled()) [[unlikely]]
          g_pace.caughtUp += behind;
      if (m_batchTiming)
-@@ -1227,6 +1356,68 @@
+@@ -1227,6 +1359,68 @@
      return KE_OK;
  }
  
@@ -2034,7 +2081,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
  int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
  {
      assertExecutor();
-@@ -1246,6 +1437,7 @@
+@@ -1246,6 +1440,7 @@
          enqueueReady(*self);
          m_currentThreadId = 0;
          m_rescheduleRequested = true;
@@ -2042,7 +2089,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
      }
      else
      {
-@@ -1588,6 +1780,27 @@
+@@ -1588,6 +1783,27 @@
  {
      assertExecutor();
      invocation.sequence = ++m_invocationSequence;
@@ -2070,7 +2117,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
      m_pendingInvocations.push_back(std::move(invocation));
      m_checkpointPending.store(true, std::memory_order_release);
  }
-@@ -1777,6 +1990,14 @@
+@@ -1777,6 +1993,14 @@
      return KE_OK;
  }
  
@@ -2085,7 +2132,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
  void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
  {
      assertExecutor();
-@@ -2310,14 +2531,22 @@
+@@ -2310,14 +2534,22 @@
              dispatchIrq(false, 9u + timer);
          }
      }
@@ -2112,7 +2159,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
      }
  
      {
-@@ -2332,6 +2561,11 @@
+@@ -2332,6 +2564,11 @@
  
  void EeScheduler::processDueDeadlines()
  {
@@ -2124,7 +2171,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
      for (;;)
      {
          std::vector<ScheduledEvent> due;
-@@ -2366,6 +2600,9 @@
+@@ -2366,6 +2603,9 @@
                  waitUntilOnTime(m_eventCv, lock, ps2x::ff::toHost(pacingDeadline), [this]()
                                  { return !m_events.empty() ||
                                           m_stopRequested.load(std::memory_order_acquire); });
@@ -2134,7 +2181,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
                  if (ps2x::pace::enabled()) [[unlikely]]
                  {
                      const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - waitStart).count();
-@@ -2420,9 +2657,29 @@
+@@ -2420,9 +2660,29 @@
          {
              if (scheduled.event.type == EeEventType::VBlankStart)
              {
@@ -2164,7 +2211,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
                  scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
                                scheduled.hostDeadline + kVBlankPeriod,
                                EeEvent{EeEventType::VBlankStart, 0, 0});
-@@ -2471,6 +2728,7 @@
+@@ -2471,6 +2731,7 @@
          break;
      }
      case EeEventType::VBlankStart:
@@ -2172,7 +2219,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
          // Asynchronous GS (PS2X_GS_ASYNC): the EE runs at most one VBlank ahead of the GS.
          m_runtime.gs().throttleAtVBlank();
          governBusyScaleAtVBlank();
-@@ -2504,6 +2762,23 @@
+@@ -2504,6 +2765,23 @@
                  m_lastDispfb = dispfb;
                  m_displayFlips.fetch_add(1u, std::memory_order_relaxed);
              }
@@ -2196,7 +2243,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
          }
          if (ps2x_cheats::enabled()) [[unlikely]]
          {
-@@ -2624,7 +2899,8 @@
+@@ -2624,7 +2902,8 @@
      std::memcpy(m_rdram + physical, &value, sizeof(value));
  }
  
@@ -2206,7 +2253,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
  {
      if (m_batchTiming)
      {
-@@ -2681,11 +2957,30 @@
+@@ -2681,11 +2960,30 @@
  
      // Unlimited fast-forward: an idle guest jumps straight to its next deadline.
      const auto idleStart = std::chrono::steady_clock::now();
@@ -2237,7 +2284,7 @@ diff -urN a/src/lib/Kernel/EeScheduler.cpp b/src/lib/Kernel/EeScheduler.cpp
      if (ps2x::pace::enabled()) [[unlikely]]
          g_pace.idleUs += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - idleStart).count();
      if (!signaled)
-@@ -2698,6 +2993,7 @@
+@@ -2698,6 +2996,7 @@
          {
              const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(remaining, std::numeric_limits<uint32_t>::max()));
              accountCycles(step);
@@ -5068,7 +5115,7 @@ diff -urN a/src/lib/gs/gs_frontend.cpp b/src/lib/gs/gs_frontend.cpp
  
 diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
 --- a/src/lib/gs/gs_gpu_backend.cpp	2026-12-13 10:59:34
-+++ b/src/lib/gs/gs_gpu_backend.cpp	2026-12-30 22:37:17
++++ b/src/lib/gs/gs_gpu_backend.cpp	2026-12-30 22:59:31
 @@ -1,5 +1,7 @@
  // GPU GS backend: see gs_gpu_backend.h for the design.
  
@@ -5077,15 +5124,16 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  #include "runtime/gs/gs_gpu_backend.h"
  
  #if !defined(PS2X_GS_GPU)
-@@ -19,6 +21,7 @@
+@@ -19,6 +21,8 @@
      void HostEndDraw(const HostFrame &) {}
      bool Active() noexcept { return false; }
      Stats TakeStats() noexcept { return {}; }
++    void DescribeNextPicture(uint64_t) noexcept {}
 +    uint64_t InPlacePictures() noexcept { return 0; }
  }
  
  #else // PS2X_GS_GPU
-@@ -28,11 +31,22 @@
+@@ -28,11 +32,22 @@
  #include "runtime/gs/ps2_gs_common.h"
  #include "runtime/gs/ps2_gs_memory.h"
  
@@ -5108,7 +5156,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  #include <array>
  #include <atomic>
  #include <chrono>
-@@ -42,10 +56,12 @@
+@@ -42,10 +57,12 @@
  #include <cstring>
  #include <iostream>
  #include <mutex>
@@ -5121,11 +5169,12 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  #include <vector>
  
  #ifndef EGL_PLATFORM_SURFACELESS_MESA
-@@ -90,14 +106,20 @@
+@@ -90,14 +107,21 @@
  
      std::atomic<bool> g_active{false};
  
 +    std::atomic<uint64_t> g_inPlacePictures{0};
++    std::atomic<uint64_t> g_censusTick{0}; // not 0: say what the next whole picture is made of
      struct AtomicStats
      {
          std::atomic<uint64_t> draws{0}, primitives{0}, flushes{0}, readbackPages{0}, uploadPages{0},
@@ -5144,7 +5193,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  
      bool envFlag(const char *name, bool fallback)
      {
-@@ -107,14 +129,21 @@
+@@ -107,14 +131,21 @@
          return std::strcmp(v, "0") != 0;
      }
  
@@ -5167,7 +5216,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              std::cerr << "[gs:gpu] " << message << std::endl;
      }
  
-@@ -177,6 +206,11 @@
+@@ -177,6 +208,11 @@
  
      bool isDepthPsm(uint8_t psm) { return psm == GS_PSM_Z32 || psm == GS_PSM_Z24 || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S; }
      bool isColorTargetPsm(uint8_t psm) { return psm == GS_PSM_CT32 || psm == GS_PSM_CT24 || psm == GS_PSM_CT16 || psm == GS_PSM_CT16S; }
@@ -5179,7 +5228,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      bool isIndexedPsm(uint8_t psm)
      {
          return psm == GS_PSM_T8 || psm == GS_PSM_T8H || psm == GS_PSM_T4 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH;
-@@ -390,6 +424,9 @@
+@@ -390,6 +426,9 @@
      c.x = wrapc(c.x, u_texSize.x, u_wrap.x, u_region.x, u_region.y);
      c.y = wrapc(c.y, u_texSize.y, u_wrap.y, u_region.z, u_region.w);
      c = clamp(c + u_texOffset, ivec2(0), u_texDims - ivec2(1));
@@ -5189,7 +5238,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  #if FMT == 1
      uint i = texelFetch(u_idx, c, 0).r;
      return floor(texelFetch(u_pal, ivec2(int(i), u_palRow), 0) * 255.0 + 0.5);
-@@ -540,6 +577,340 @@
+@@ -540,6 +579,340 @@
  }
  )";
  
@@ -5530,7 +5579,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      const char *kBlitVertexShader = R"(#version 300 es
  void main()
  {
-@@ -548,6 +919,15 @@
+@@ -548,6 +921,15 @@
  }
  )";
  
@@ -5546,7 +5595,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      const char *kBlitFragmentShader = R"(#version 300 es
  precision highp float;
  precision highp int;
-@@ -555,16 +935,169 @@
+@@ -555,16 +937,169 @@
  uniform ivec2 u_origin;
  uniform ivec2 u_rows;
  uniform ivec2 u_dims;
@@ -5716,7 +5765,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      // ---- shader key -------------------------------------------------------------------------------
  
      enum TexFmt : uint32_t
-@@ -576,12 +1109,25 @@
+@@ -576,12 +1111,25 @@
          kFmtRt16 = 4,   // CT16 render target (stored 5551-quantised)
      };
  
@@ -5742,7 +5791,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  
          uint64_t pack() const
          {
-@@ -596,15 +1142,27 @@
+@@ -596,15 +1144,27 @@
              put(atst, 3); put(afail, 2); put(apass, 2); put(date, 1); put(datm, 1);
              put(abe, 1); put(asel, 2); put(bsel, 2); put(csel, 2); put(dsel, 2); put(pabe, 1); put(fba, 1);
              put(rtfmt, 2); put(fbmsk, 1); put(needDst, 1);
@@ -5776,7 +5825,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      };
  
      struct DrawUniforms
-@@ -622,6 +1180,19 @@
+@@ -622,6 +1182,19 @@
          GLuint fbmsk = 0;
      };
  
@@ -5796,7 +5845,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      struct Vertex
      {
          float pos[3];
-@@ -673,6 +1244,53 @@
+@@ -673,6 +1246,53 @@
          uint64_t lastUse = 0;
      };
  
@@ -5850,7 +5899,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      struct TexEntry
      {
          GLuint texture = 0;
-@@ -682,12 +1300,31 @@
+@@ -682,12 +1302,31 @@
          uint64_t stamp = 0;
          uint64_t lastUse = 0;
          size_t bytes = 0;
@@ -5883,7 +5932,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          Copy,
          ClearDepth,
      };
-@@ -702,7 +1339,9 @@
+@@ -702,7 +1341,9 @@
          DrawUniforms u;
          GLuint texture = 0;      // unit 0 (RGBA) or unit 1 (indices)
          bool indexed = false;
@@ -5893,7 +5942,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          GLenum mode = GL_TRIANGLES;
          uint32_t first = 0, count = 0;
          int scissor[4] = {0, 0, 0, 0};
-@@ -713,6 +1352,7 @@
+@@ -713,6 +1354,7 @@
          int x = 0, y = 0, w = 0, h = 0;
          size_t dataOffset = 0;
          float depthValue = 0.0f;
@@ -5901,7 +5950,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      };
  
      // Everything a batch of primitives shares (decided when the batch opens).
-@@ -725,6 +1365,7 @@
+@@ -725,6 +1367,7 @@
          DrawUniforms u;
          GLuint texture = 0;
          bool indexed = false;
@@ -5909,7 +5958,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          GLuint palette = 0;
          GLenum mode = GL_TRIANGLES;
          int scissor[4] = {0, 0, 0, 0};
-@@ -734,7 +1375,12 @@
+@@ -734,7 +1377,12 @@
          double zScale = 1.0, zMax = 0.0;
          int scissorX0 = 0, scissorY0 = 0, scissorX1 = -1, scissorY1 = -1;
          bool feedback = false;
@@ -5922,15 +5971,16 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      };
  
      // The draw state a batch is keyed by: two primitives with equal keys can share a draw call.
-@@ -816,6 +1462,7 @@
+@@ -816,6 +1464,8 @@
          glFlush();
      }
  
++    void DescribeNextPicture(uint64_t tick) noexcept { g_censusTick.store(tick, std::memory_order_relaxed); }
 +    uint64_t InPlacePictures() noexcept { return g_inPlacePictures.load(std::memory_order_relaxed); }
      bool Active() noexcept { return g_active.load(std::memory_order_relaxed); }
  
      Stats TakeStats() noexcept
-@@ -830,6 +1477,11 @@
+@@ -830,6 +1480,11 @@
          s.textureTexels = g_stats.textureTexels.exchange(0, std::memory_order_relaxed);
          s.feedbackCopies = g_stats.feedbackCopies.exchange(0, std::memory_order_relaxed);
          s.programs = g_stats.programs.exchange(0, std::memory_order_relaxed);
@@ -5942,7 +5992,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          s.presents = g_stats.presents.exchange(0, std::memory_order_relaxed);
          return s;
      }
-@@ -851,11 +1503,162 @@
+@@ -851,11 +1506,162 @@
      EGLContext context = EGL_NO_CONTEXT;
      bool readbackPresent = false;
      GLuint vao = 0, vbo = 0;
@@ -6107,7 +6157,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      int nextSlot = 0;
  
      // Render targets and depth buffers
-@@ -874,6 +1677,9 @@
+@@ -874,6 +1680,9 @@
      // Textures
      std::unordered_map<uint64_t, TexEntry> textures;
      size_t textureBytes = 0;
@@ -6117,7 +6167,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      std::array<GLuint, 3> paletteAtlas{};
      int atlasIndex = 0;
      int atlasRow = 0;
-@@ -887,20 +1693,55 @@
+@@ -887,20 +1696,55 @@
      // page is compared with its last known contents and counts as written only if it changed.
      std::vector<uint8_t> shadow;
      std::array<uint8_t, kPages> pending{};
@@ -6174,7 +6224,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      bool twoPass = false;
  
      // State cache (valid only inside execute)
-@@ -909,9 +1750,20 @@
+@@ -909,9 +1753,20 @@
  
      // Transfers
      bool xferWrites = false;
@@ -6195,7 +6245,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  
      // ------------------------------------------------------------------ GL setup
  
-@@ -1016,6 +1868,8 @@
+@@ -1016,6 +1871,8 @@
              const char *e = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
              if (e && std::strcmp(e, "GL_EXT_shader_framebuffer_fetch") == 0)
                  fetch = true;
@@ -6204,7 +6254,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          }
          if (!fetch)
          {
-@@ -1025,6 +1879,13 @@
+@@ -1025,6 +1882,13 @@
  
          std::string log;
          vertexShader = compileShader(GL_VERTEX_SHADER, kVertexShader, log);
@@ -6218,7 +6268,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          GLuint bvs = compileShader(GL_VERTEX_SHADER, kBlitVertexShader, log);
          GLuint bfs = compileShader(GL_FRAGMENT_SHADER, kBlitFragmentShader, log);
          if (!vertexShader || !bvs || !bfs)
-@@ -1032,17 +1893,48 @@
+@@ -1032,17 +1896,48 @@
              why = "shader compile failed: " + log;
              return false;
          }
@@ -6274,7 +6324,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  
          // Compile one ordinary program now so a broken driver shows here, not mid-game.
          ShaderKey probe;
-@@ -1054,12 +1946,27 @@
+@@ -1054,12 +1949,27 @@
              why = "draw program failed to build";
              return false;
          }
@@ -6306,7 +6356,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          glEnableVertexAttribArray(0);
          glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void *>(offsetof(Vertex, pos)));
          glEnableVertexAttribArray(1);
-@@ -1068,6 +1975,7 @@
+@@ -1068,6 +1978,7 @@
          glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(Vertex), reinterpret_cast<void *>(offsetof(Vertex, col)));
          glEnableVertexAttribArray(3);
          glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void *>(offsetof(Vertex, fog)));
@@ -6314,7 +6364,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  
          glGenTextures(3, paletteAtlas.data());
          for (GLuint t : paletteAtlas)
-@@ -1077,6 +1985,10 @@
+@@ -1077,6 +1988,10 @@
              setNearest();
          }
          atlasRows.assign(256, {});
@@ -6325,7 +6375,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          glPixelStorei(GL_PACK_ALIGNMENT, 1);
          glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
          glDisable(GL_DITHER);
-@@ -1117,49 +2029,139 @@
+@@ -1117,49 +2032,139 @@
          }
          const char *present = std::getenv("PS2X_GS_GPU_PRESENT");
          const char *dump = std::getenv("PS2X_GS_DUMP");
@@ -6470,7 +6520,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              glDeleteShader(fs);
          }
          statAdd(g_stats.programs);
-@@ -1175,10 +2177,13 @@
+@@ -1175,10 +2180,13 @@
          glUniform1i(glGetUniformLocation(p.program, "u_idx"), 1);
          glUniform1i(glGetUniformLocation(p.program, "u_pal"), 2);
          p.uTexSize = glGetUniformLocation(p.program, "u_texSize");
@@ -6484,7 +6534,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          p.uTexa = glGetUniformLocation(p.program, "u_texa");
          p.uPalRow = glGetUniformLocation(p.program, "u_palRow");
          p.uFogCol = glGetUniformLocation(p.program, "u_fogCol");
-@@ -1197,6 +2202,53 @@
+@@ -1197,6 +2205,53 @@
              deferredTextures.push_back(t);
      }
  
@@ -6538,7 +6588,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      RenderTarget *getTarget(uint32_t fbp, uint32_t fbw, uint8_t psm)
      {
          fbp %= kPages;
-@@ -1237,7 +2289,7 @@
+@@ -1237,7 +2292,7 @@
          t->lastUse = ++useCounter;
          glGenTextures(1, &t->texture);
          glBindTexture(GL_TEXTURE_2D, t->texture);
@@ -6547,7 +6597,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          setNearest();
          glGenFramebuffers(1, &t->readFbo);
          glBindFramebuffer(GL_FRAMEBUFFER, t->readFbo);
-@@ -1248,6 +2300,8 @@
+@@ -1248,6 +2303,8 @@
          return targets.back().get();
      }
  
@@ -6556,7 +6606,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      void retireTarget(RenderTarget *t)
      {
          // Pending commands may draw into it or build an FBO for it: run them while it exists
-@@ -1299,7 +2353,9 @@
+@@ -1299,7 +2356,9 @@
          const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
          if (status != GL_FRAMEBUFFER_COMPLETE)
              logLimited("fbo", "framebuffer incomplete (0x" + std::to_string(status) + ")");
@@ -6567,7 +6617,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          fbos[k] = fbo;
          return fbo;
      }
-@@ -1349,7 +2405,7 @@
+@@ -1349,7 +2408,7 @@
          d->lastUse = ++useCounter;
          glGenTextures(1, &d->texture);
          glBindTexture(GL_TEXTURE_2D, d->texture);
@@ -6576,7 +6626,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          setNearest();
          glGenFramebuffers(1, &d->fbo);
          glBindFramebuffer(GL_FRAMEBUFFER, d->fbo);
-@@ -1366,10 +2422,436 @@
+@@ -1366,10 +2425,436 @@
      }
      std::vector<std::unique_ptr<DepthBuffer>> retiredDepths;
  
@@ -7014,7 +7064,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      {
          bool any = false;
          for (uint32_t p : pages)
-@@ -1377,48 +2859,67 @@
+@@ -1377,48 +2862,67 @@
                  any = true;
          if (!any)
              return;
@@ -7090,7 +7140,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          std::vector<uint32_t> pages;
          for (uint32_t p = 0; p < kPages; ++p)
              if (owner[p])
-@@ -1426,25 +2927,62 @@
+@@ -1426,25 +2930,62 @@
          resolvePages(pages);
      }
  
@@ -7159,7 +7209,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              {
                  owner[p] = nullptr; // the target's copy is no longer current: count as changed
                  force[p] = 1;
-@@ -1455,10 +2993,30 @@
+@@ -1455,10 +2996,30 @@
          resolvePages(partial);
      }
  
@@ -7191,7 +7241,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      }
  
      void settleWrites()
-@@ -1466,22 +3024,53 @@
+@@ -1466,22 +3027,53 @@
          if (!anyPending)
              return;
          anyPending = false;
@@ -7248,7 +7298,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              writeStamp[p] = s;
          }
      }
-@@ -1499,6 +3088,7 @@
+@@ -1499,6 +3091,7 @@
              return;
          std::vector<uint32_t> foreign;
          std::vector<uint32_t> pages;
@@ -7256,7 +7306,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const uint32_t pr0 = static_cast<uint32_t>(y0) / t->pageH, pr1 = static_cast<uint32_t>(y1) / t->pageH;
          const uint32_t pc0 = static_cast<uint32_t>(x0) / t->pageW, pc1 = static_cast<uint32_t>(x1) / t->pageW;
          for (uint32_t pr = pr0; pr <= pr1; ++pr)
-@@ -1506,7 +3096,20 @@
+@@ -1506,7 +3099,20 @@
              {
                  const uint32_t p = (t->basePage + pr * t->pagesPerRow + pc) % kPages;
                  if (owner[p] == t)
@@ -7277,7 +7327,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                  if (owner[p])
                      foreign.push_back(p);
                  pages.push_back(p);
-@@ -1514,7 +3117,13 @@
+@@ -1514,7 +3120,13 @@
          if (pages.empty())
              return;
          if (!foreign.empty())
@@ -7291,7 +7341,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          for (uint32_t p : pages)
          {
              if (cpuStamp[p] > t->sync[p])
-@@ -1523,10 +3132,107 @@
+@@ -1523,10 +3135,107 @@
                  t->sync[p] = cpuStamp[p];
              }
              if (write)
@@ -7399,7 +7449,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      // Records a copy of one page of local memory into the target.
      void uploadPage(RenderTarget *t, uint32_t p)
      {
-@@ -1536,19 +3242,45 @@
+@@ -1536,19 +3245,45 @@
          const ReadFn read = readFnFor(t->psm);
          if (!read)
              return;
@@ -7449,7 +7499,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          Cmd c;
          c.kind = CmdKind::Upload;
          c.rt = t;
-@@ -1563,6 +3295,301 @@
+@@ -1563,6 +3298,301 @@
  
      // ------------------------------------------------------------------ textures
  
@@ -7751,7 +7801,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      struct DecodeJob
      {
          uint8_t *vram;
-@@ -1573,15 +3600,65 @@
+@@ -1573,15 +3603,65 @@
          GSTexaReg texa;
          uint8_t *indices;
          uint32_t *rgba;
@@ -7818,7 +7868,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                  const size_t i = static_cast<size_t>(v) * j.w + u;
                  if (j.indices)
                      j.indices[i] = static_cast<uint8_t>(raw);
-@@ -1592,6 +3669,80 @@
+@@ -1592,6 +3672,80 @@
              }
      }
  
@@ -7899,7 +7949,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      // The texture decoded from local memory (indices or RGBA), cached while its pages are not
      // written.
      TexEntry *decodedTexture(const GSDrawState &state)
-@@ -1620,14 +3771,53 @@
+@@ -1620,14 +3774,53 @@
                      newest = writeStamp[p];
                      whyPage = p;
                  }
@@ -7956,7 +8006,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              textures.erase(it);
          }
  
-@@ -1635,6 +3825,16 @@
+@@ -1635,6 +3828,16 @@
          constexpr size_t kBudget = 128u << 20;
          constexpr size_t kMaxEntries = 512;
          const size_t bytes = static_cast<size_t>(w) * h * (indexed ? 1u : 4u);
@@ -7973,7 +8023,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          while (!textures.empty() && (textureBytes + bytes > kBudget || textures.size() >= kMaxEntries))
          {
              auto oldest = textures.end();
-@@ -1644,10 +3844,11 @@
+@@ -1644,10 +3847,11 @@
              if (oldest == textures.end())
                  break;
              textureBytes -= oldest->second.bytes;
@@ -7986,7 +8036,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          {
              char line[160];
              std::snprintf(line, sizeof(line), "texture decode (%s%s%u): tbp=%u tbw=%u psm=0x%x %dx%d", why,
-@@ -1658,39 +3859,117 @@
+@@ -1658,39 +3862,117 @@
                  logLimited("texnew", line, 40);
          }
          TexEntry e;
@@ -8119,7 +8169,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          statAdd(g_stats.textureDecodes);
          statAdd(g_stats.textureTexels, static_cast<uint64_t>(w) * h);
          textureBytes += bytes;
-@@ -1734,29 +4013,42 @@
+@@ -1734,29 +4016,42 @@
      }
  
      // A render target that holds the texture in a format the shader can sample directly.
@@ -8170,7 +8220,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      }
  
      // ------------------------------------------------------------------ batches
-@@ -1771,7 +4063,7 @@
+@@ -1771,7 +4066,7 @@
          {
          case GS_PRIM_LINE:
          case GS_PRIM_LINESTRIP:
@@ -8179,7 +8229,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              break;
          case GS_PRIM_POINT:
              primClass = 3;
-@@ -1811,6 +4103,44 @@
+@@ -1811,6 +4106,44 @@
          return k;
      }
  
@@ -8224,7 +8274,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      void closeBatch()
      {
          if (!open)
-@@ -1819,6 +4149,19 @@
+@@ -1819,6 +4152,19 @@
          const uint32_t count = static_cast<uint32_t>(verts.size()) - batchFirst;
          if (count == 0 || !setup.program)
              return;
@@ -8244,7 +8294,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          Cmd c;
          c.kind = CmdKind::Draw;
          c.rt = setup.rt;
-@@ -1827,7 +4170,9 @@
+@@ -1827,7 +4173,9 @@
          c.u = setup.u;
          c.texture = setup.texture;
          c.indexed = setup.indexed;
@@ -8254,7 +8304,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          c.mode = setup.mode;
          c.first = batchFirst;
          c.count = count;
-@@ -1836,6 +4181,11 @@
+@@ -1836,6 +4184,11 @@
          c.depthWrite = setup.depthWrite;
          c.depthFunc = setup.depthFunc;
          std::memcpy(c.colorMask, setup.colorMask, sizeof(c.colorMask));
@@ -8266,7 +8316,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          cmds.push_back(c);
          if (twoPass && setup.program2)
          {
-@@ -1851,12 +4201,20 @@
+@@ -1851,12 +4204,20 @@
          const GSDrawState &s = b.state;
          const GSContext &ctx = s.context;
          setup = BatchSetup{};
@@ -8289,7 +8339,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const bool ztest = ztst >= 2u;
          if (zwrite || ztest)
          {
-@@ -1899,7 +4257,9 @@
+@@ -1899,7 +4260,9 @@
          k.fge = s.prim.fge ? 1u : 0u;
          k.rtfmt = ctx.frame.psm == GS_PSM_CT24 ? 1u : ((ctx.frame.psm == GS_PSM_CT16 || ctx.frame.psm == GS_PSM_CT16S) ? 2u : 0u);
          const uint64_t primClass = (key.w[2] >> 26) & 3u;
@@ -8300,7 +8350,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (k.rtfmt == 1u)
              setup.colorMask[3] = false;
  
-@@ -1925,11 +4285,13 @@
+@@ -1925,11 +4288,13 @@
              u.texa[0] = s.texa.ta0;
              u.texa[1] = s.texa.ta1;
              u.texa[2] = s.texa.aem ? 1.0f : 0.0f;
@@ -8315,7 +8365,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      gpuPages = true;
              });
              bool done = false;
-@@ -1940,7 +4302,18 @@
+@@ -1940,7 +4305,18 @@
                  RenderTarget *src = textureTarget(tex, ew, eh, ox, oy, fmt);
                  if (src)
                  {
@@ -8335,7 +8385,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      GLuint texture = src->texture;
                      if (src == rt)
                      {
-@@ -1949,16 +4322,16 @@
+@@ -1949,16 +4325,16 @@
                          {
                              glGenTextures(1, &src->tempTexture);
                              glBindTexture(GL_TEXTURE_2D, src->tempTexture);
@@ -8357,7 +8407,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                          if (c.w > 0 && c.h > 0)
                              cmds.push_back(c);
                          texture = src->tempTexture;
-@@ -1978,7 +4351,7 @@
+@@ -1978,7 +4354,7 @@
                      logLimited("texreadback", "texture psm 0x" + std::to_string(tex.psm) + " read back from a render target");
                      std::vector<uint32_t> pages;
                      forEachPage(tex.psm, tex.tbp0, tex.tbw, 0, 0, ew - 1, eh - 1, [&](uint32_t p, bool) {
@@ -8366,7 +8416,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                              pages.push_back(p);
                      });
                      resolvePages(pages);
-@@ -1994,8 +4367,34 @@
+@@ -1994,8 +4370,34 @@
                  setup.indexed = e->indexed;
                  u.texDims[0] = e->w;
                  u.texDims[1] = e->h;
@@ -8402,7 +8452,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      k.fmt = kFmtIndexed;
                      int row = 0;
                      setup.palette = paletteRow(s, row);
-@@ -2006,10 +4405,19 @@
+@@ -2006,10 +4408,19 @@
              }
          }
  
@@ -8424,7 +8474,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          k.atst = ate ? atst : 1u;
          k.afail = afail;
          setup.u.aref = static_cast<float>((ctx.test >> 4) & 0xFFu);
-@@ -2034,11 +4442,38 @@
+@@ -2034,11 +4445,38 @@
              k.dsel = static_cast<uint32_t>((ctx.alpha >> 6) & 3u);
              k.pabe = s.pabe ? 1u : 0u;
              setup.u.fix = static_cast<float>((ctx.alpha >> 32) & 0xFFu);
@@ -8465,7 +8515,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              k.fbmsk = 1;
              k.needDst = 1;
              setup.u.fbmsk = ctx.frame.fbmsk;
-@@ -2047,6 +4482,9 @@
+@@ -2047,6 +4485,9 @@
          setup.u.fogCol[1] = s.fogG;
          setup.u.fogCol[2] = s.fogB;
  
@@ -8475,7 +8525,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (twoPass)
          {
              k.apass = 1;
-@@ -2061,12 +4499,11 @@
+@@ -2061,12 +4502,11 @@
          return true;
      }
  
@@ -8490,7 +8540,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          v.pos[2] = static_cast<float>(std::min(std::max(z, 0.0), setup.zMax) * setup.zScale);
          v.stq[0] = s;
          v.stq[1] = t;
-@@ -2076,21 +4513,117 @@
+@@ -2076,21 +4516,117 @@
          v.col[2] = c.b;
          v.col[3] = c.a;
          v.fog = static_cast<float>(fog);
@@ -8611,7 +8661,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
          const uint32_t n = std::min<uint32_t>(b.vertexCount, 3u);
          for (uint32_t i = 0; i < n; ++i)
-@@ -2102,12 +4635,31 @@
+@@ -2102,12 +4638,31 @@
              maxY = std::max(maxY, y);
          }
          const int bx0 = std::max<int>(static_cast<int>(std::floor(minX)) - 1, ctx.scissor.x0);
@@ -8645,7 +8695,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (isDepthPsm(ctx.frame.psm))
          {
              closeBatch();
-@@ -2128,7 +4680,7 @@
+@@ -2128,7 +4683,7 @@
              // for bilinear), within the texture's extent; the whole extent when coordinates wrap.
              int ew, eh;
              textureExtent(s, ew, eh);
@@ -8654,7 +8704,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              for (uint32_t i = 0; i < n; ++i)
              {
                  const GSVertex &v = b.vertices[i];
-@@ -2144,6 +4696,8 @@
+@@ -2144,6 +4699,8 @@
                      uu = v.s / q * s.textureWidth;
                      vv = v.t / q * s.textureHeight;
                  }
@@ -8663,7 +8713,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                  u0 = std::min(u0, uu);
                  u1 = std::max(u1, uu);
                  v0 = std::min(v0, vv);
-@@ -2151,6 +4705,33 @@
+@@ -2151,6 +4708,33 @@
              }
              int tu0 = static_cast<int>(std::floor(u0)) - 1, tu1 = static_cast<int>(std::ceil(u1)) + 1;
              int tv0 = static_cast<int>(std::floor(v0)) - 1, tv1 = static_cast<int>(std::ceil(v1)) + 1;
@@ -8697,7 +8747,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              if ((ctx.clamp & 3u) != 1u || !std::isfinite(u0) || !std::isfinite(u1))
              {
                  if (tu0 < 0 || tu1 >= ew || (ctx.clamp & 3u) >= 2u || !std::isfinite(u0) || !std::isfinite(u1))
-@@ -2171,12 +4752,16 @@
+@@ -2171,12 +4755,16 @@
              tu1 = std::clamp(tu1, 0, ew - 1);
              tv0 = std::clamp(tv0, 0, eh - 1);
              tv1 = std::clamp(tv1, 0, eh - 1);
@@ -8717,7 +8767,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                                  feedback = true;
                          });
          }
-@@ -2195,10 +4780,67 @@
+@@ -2195,10 +4783,67 @@
              preparedRect[2] = -1;
              preparedRect[3] = -1;
          }
@@ -8788,7 +8838,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (!(bx0 >= preparedRect[0] && by0 >= preparedRect[1] && bx1 <= preparedRect[2] && by1 <= preparedRect[3]))
          {
              if (preparedRect[2] < preparedRect[0])
-@@ -2217,7 +4859,165 @@
+@@ -2217,7 +4862,165 @@
              }
              prepareTargetRect(setup.rt, preparedRect[0], preparedRect[1], preparedRect[2], preparedRect[3], true);
          }
@@ -8954,7 +9004,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const GSVertex &v0 = b.vertices[0];
          const GSVertex &v1 = b.vertices[1];
          const GSVertex &v2 = b.vertices[2];
-@@ -2275,24 +5075,37 @@
+@@ -2275,24 +5078,37 @@
          {
              if (b.vertexCount < 2u)
                  return;
@@ -8997,7 +9047,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              executePending();
      }
  
-@@ -2341,40 +5154,1072 @@
+@@ -2341,40 +5157,1072 @@
  
      // ------------------------------------------------------------------ execution
  
@@ -10076,7 +10126,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                      break;
                  case CmdKind::Copy:
-@@ -2382,7 +6227,7 @@
+@@ -2382,7 +6230,7 @@
                      glActiveTexture(GL_TEXTURE0);
                      glBindTexture(GL_TEXTURE_2D, c.rt->tempTexture);
                      boundTex[0] = c.rt->tempTexture;
@@ -10085,7 +10135,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
                      boundFbo = ~0u;
                      break;
-@@ -2390,7 +6235,7 @@
+@@ -2390,7 +6238,7 @@
                      glBindFramebuffer(GL_FRAMEBUFFER, c.depth->fbo);
                      boundFbo = c.depth->fbo;
                      glEnable(GL_SCISSOR_TEST);
@@ -10094,7 +10144,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      scissorState = -1;
                      glDepthMask(GL_TRUE);
                      depthWriteState = 1;
-@@ -2399,11 +6244,20 @@
+@@ -2399,11 +6247,20 @@
                      break;
                  case CmdKind::Draw:
                  {
@@ -10116,7 +10166,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                          boundFbo = fbo;
                      }
                      if (boundProgram != c.program->program)
-@@ -2413,17 +6267,45 @@
+@@ -2413,17 +6270,45 @@
                      }
                      const Program &p = *c.program;
                      const DrawUniforms &u = c.u;
@@ -10173,7 +10223,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      if (c.texture)
                      {
                          const int unit = c.indexed ? 1 : 0;
-@@ -2434,6 +6316,11 @@
+@@ -2434,6 +6319,11 @@
                              boundTex[unit] = c.texture;
                          }
                      }
@@ -10185,7 +10235,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      if (c.palette && boundTex[2] != c.palette)
                      {
                          glActiveTexture(GL_TEXTURE2);
-@@ -2445,7 +6332,7 @@
+@@ -2445,7 +6335,7 @@
                          glEnable(GL_SCISSOR_TEST);
                          scissorState = 1;
                      }
@@ -10194,7 +10244,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
                      const bool depthTest = c.depthTest && c.depth;
                      if (depthTestState != static_cast<int>(depthTest))
                      {
-@@ -2468,18 +6355,41 @@
+@@ -2468,18 +6358,41 @@
                              depthWriteState = c.depthWrite;
                          }
                      }
@@ -10221,7 +10271,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
 +                        }
 +                        blendState = blend;
 +                    }
-+                    if (fillFile)
++                    if (fillFile || census)
 +                        countFill(c);
 +                    if (tracePasses)
 +                        tracePassDraw(box, c);
@@ -10239,7 +10289,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
              glDepthMask(GL_TRUE);
              glDisable(GL_SCISSOR_TEST);
-@@ -2491,6 +6401,8 @@
+@@ -2491,6 +6404,8 @@
          cmds.clear();
          verts.clear();
          staging.clear();
@@ -10248,7 +10298,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          if (!deferredTextures.empty())
          {
              glDeleteTextures(static_cast<GLsizei>(deferredTextures.size()), deferredTextures.data());
-@@ -2503,28 +6415,386 @@
+@@ -2503,28 +6418,420 @@
          }
          retired.clear();
          retiredDepths.clear();
@@ -10402,6 +10452,36 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
 +        fill.clear();
 +    }
 +
++    // One picture of a slow scene in the log, its costliest kinds of draw first (DescribeNextPicture).
++    uint64_t census = 0;
++    void writeCensus()
++    {
++        std::vector<std::pair<std::string, Fill>> kinds(fill.begin(), fill.end());
++        std::sort(kinds.begin(), kinds.end(), [](const auto &a, const auto &b) { return a.second.pixels > b.second.pixels; });
++        double pixels = 0.0;
++        uint64_t draws = 0;
++        for (const auto &[name, f] : kinds)
++        {
++            pixels += f.pixels;
++            draws += f.draws;
++        }
++        constexpr double kScreen = 640.0 * 224.0;
++        std::string out;
++        char line[340];
++        std::snprintf(line, sizeof(line), "[slow:picture] tick=%llu draws=%llu fill=%.1f screens, %zu kinds\n", static_cast<unsigned long long>(census),
++                      static_cast<unsigned long long>(draws), pixels / kScreen, kinds.size());
++        out += line;
++        for (size_t i = 0; i < kinds.size() && i < 6u; ++i)
++        {
++            std::snprintf(line, sizeof(line), "[slow:draw] fill=%.1f draws=%llu %s\n", kinds[i].second.pixels / kScreen,
++                          static_cast<unsigned long long>(kinds[i].second.draws), kinds[i].first.c_str());
++            out += line;
++        }
++        std::cerr << out << std::flush;
++        fill.clear();
++        census = 0;
++    }
++
 +    // ------------------------------------------------------------------ pacing
 +
 +    // The CPU can send pictures faster than a small GPU draws them. Without a limit they queue up
@@ -10413,6 +10493,10 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
 +        executePending(true);
 +        if (fillFile)
 +            writeFill();
++        else if (census)
++            writeCensus();
++        if (!census && !fillFile)
++            census = g_censusTick.exchange(0, std::memory_order_relaxed);
 +        const ps2x::pace::Timer cost(ps2x::pace::kFrameEnd);
 +        frameFences.push_back(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
 +        ++pictures;
@@ -10639,7 +10723,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          const uint64_t dispfb = crt1 ? request.dispfb1 : request.dispfb2;
          const uint64_t display = crt1 ? request.display1 : request.display2;
          const DisplayGeometry geom = decodeDisplayGeometry(display, request.smode2);
-@@ -2535,7 +6805,7 @@
+@@ -2535,7 +6842,7 @@
          int oy = static_cast<int>((dispfb >> 43) & 0x7FFu);
          const uint32_t displayFbp = fbp;
          bool usedPreferred = false;
@@ -10648,7 +10732,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              (request.preferredSource.fbw != 0u || request.preferredSource.fbp != displayFbp))
          {
              if ((request.preferredSource.fbp % 32u) != 0u)
-@@ -2556,55 +6826,69 @@
+@@ -2556,55 +6863,69 @@
              for (auto &t : targets)
                  if (t->basePage == 0u && t->fbw == fbw && t->psm == psm)
                      drawn = true;
@@ -10750,7 +10834,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
              slot.renderFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
              glBindFramebuffer(GL_FRAMEBUFFER, 0);
              boundFbo = ~0u;
-@@ -2627,6 +6911,16 @@
+@@ -2627,6 +6948,16 @@
  
      PresentationFrame presentReadback(const GSPresentationRequest &request)
      {
@@ -10767,7 +10851,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          resolveAll();
          statAdd(g_stats.presents);
          return cpu.Present(request);
-@@ -2634,6 +6928,7 @@
+@@ -2634,6 +6965,7 @@
  
      void reset()
      {
@@ -10775,7 +10859,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          closeBatch();
          if (gl)
          {
-@@ -2646,6 +6941,7 @@
+@@ -2646,6 +6978,7 @@
              executePending();
          }
          owner.fill(nullptr);
@@ -10783,7 +10867,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          cpu.Reset();
      }
  };
-@@ -2654,6 +6950,19 @@
+@@ -2654,6 +6987,19 @@
  
  GSGpuBackend::GSGpuBackend() : m(std::make_unique<Impl>()) {}
  
@@ -10803,7 +10887,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
  GSGpuBackend::~GSGpuBackend()
  {
      g_active.store(false, std::memory_order_relaxed);
-@@ -2669,6 +6978,10 @@
+@@ -2669,6 +7015,10 @@
  
  void GSGpuBackend::Reset()
  {
@@ -10814,7 +10898,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
      {
          m->cpu.Reset();
-@@ -2679,29 +6992,93 @@
+@@ -2679,29 +7029,93 @@
  
  void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
  {
@@ -10908,7 +10992,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      m->cpu.LoadClut(tex0, texclut);
      const uint64_t h = m->cpu.ClutHash();
      if (h != m->clutHash)
-@@ -2711,8 +7088,86 @@
+@@ -2711,8 +7125,86 @@
      }
  }
  
@@ -10995,7 +11079,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
      {
          m->cpu.BeginTransfer(command);
-@@ -2722,13 +7177,32 @@
+@@ -2722,13 +7214,32 @@
      const auto &b = command.bitbltbuf;
      const auto &p = command.trxpos;
      const int rrw = std::max<int>(command.trxreg.rrw, 1), rrh = std::max<int>(command.trxreg.rrh, 1);
@@ -11030,7 +11114,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
          m->xferPsm = b.dpsm;
          m->xferBp = b.dbp;
          m->xferBw = std::max<uint32_t>(b.dbw, 1u);
-@@ -2744,19 +7218,85 @@
+@@ -2744,19 +7255,85 @@
  
  void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -11118,7 +11202,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (m->gl)
          m->closeBatch();
      else
-@@ -2765,22 +7305,120 @@
+@@ -2765,22 +7342,120 @@
  
  void GSGpuBackend::TextureFlush()
  {
@@ -11243,7 +11327,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
          return m->cpu.Present(request);
      return m->present(request);
-@@ -2788,6 +7426,10 @@
+@@ -2788,6 +7463,10 @@
  
  bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
  {
@@ -11254,7 +11338,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
          return m->cpu.ClearFramebuffer(context, rgba);
      m->closeBatch();
-@@ -2796,6 +7438,7 @@
+@@ -2796,6 +7475,7 @@
      const int x0 = context.scissor.x0, y0 = context.scissor.y0;
      const int x1 = std::max<int>(x0, context.scissor.x1), y1 = std::max<int>(y0, context.scissor.y1);
      m->beforeCpuWrite(context.frame.psm, bp, bw, x0, y0, x1, y1);
@@ -11262,7 +11346,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      const bool result = m->cpu.ClearFramebuffer(context, rgba);
      m->markCpuWrite(context.frame.psm, bp, bw, x0, y0, x1, y1);
      return result;
-@@ -2803,22 +7446,31 @@
+@@ -2803,22 +7483,31 @@
  
  uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
  {
@@ -11294,7 +11378,7 @@ diff -urN a/src/lib/gs/gs_gpu_backend.cpp b/src/lib/gs/gs_gpu_backend.cpp
      if (!m->ensureGl())
      {
          m->cpu.WriteVram(psm, base, bw, x, y, value);
-@@ -2827,12 +7479,17 @@
+@@ -2827,12 +7516,17 @@
      m->closeBatch();
      const uint32_t w = std::max<uint32_t>(bw, 1u);
      m->beforeCpuWrite(static_cast<uint8_t>(psm), base, w, static_cast<int>(x), static_cast<int>(y), static_cast<int>(x), static_cast<int>(y));
@@ -12302,22 +12386,26 @@ diff -urN a/src/lib/ps2_disc_menu.cpp b/src/lib/ps2_disc_menu.cpp
 +}
 diff -urN a/src/lib/ps2_iop_host.cpp b/src/lib/ps2_iop_host.cpp
 --- a/src/lib/ps2_iop_host.cpp	2026-12-13 05:29:32
-+++ b/src/lib/ps2_iop_host.cpp	2026-12-30 19:04:02
++++ b/src/lib/ps2_iop_host.cpp	2026-12-30 22:59:31
 @@ -1,4 +1,5 @@
  #include "ps2_iop_host.h"
 +#include "runtime/ps2_disc_image.h"
  
  #include "ps2_runtime.h"
  #include "ps2_stubs.h"
-@@ -7,6 +8,7 @@
+@@ -7,7 +8,11 @@
  #include "runtime/ps2_memory.h"
  #include "Kernel/Stubs/MemoryCard.h"
  #include "Kernel/Syscalls/Common.h"
 +#include "Kernel/Syscalls/RPC.h"
  
++#include <unordered_map>
++#include <string>
++#include <mutex>
  #include <algorithm>
  #include <cstring>
-@@ -163,6 +165,8 @@
+ #include <filesystem>
+@@ -163,6 +168,8 @@
      {
          uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
          ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::writeGuest", nullptr);
@@ -12326,7 +12414,7 @@ diff -urN a/src/lib/ps2_iop_host.cpp b/src/lib/ps2_iop_host.cpp
          std::memcpy(destination, source, size);
      }
      return true;
-@@ -179,6 +183,8 @@
+@@ -179,6 +186,8 @@
      {
          uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
          ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::zeroGuest", nullptr);
@@ -12335,7 +12423,7 @@ diff -urN a/src/lib/ps2_iop_host.cpp b/src/lib/ps2_iop_host.cpp
          std::memset(destination, 0, size);
      }
      return true;
-@@ -276,7 +282,8 @@
+@@ -276,7 +285,8 @@
      case ps2x::iop::HostPathKind::CdRoot:
          return paths.cdRoot.string();
      case ps2x::iop::HostPathKind::CdImage:
@@ -12345,7 +12433,7 @@ diff -urN a/src/lib/ps2_iop_host.cpp b/src/lib/ps2_iop_host.cpp
      case ps2x::iop::HostPathKind::HostRoot:
          return paths.hostRoot.string();
      case ps2x::iop::HostPathKind::MemoryCardRoot:
-@@ -305,6 +312,7 @@
+@@ -305,6 +315,7 @@
      }
  
      const std::filesystem::path hostPath{std::string(path)};
@@ -12353,12 +12441,10 @@ diff -urN a/src/lib/ps2_iop_host.cpp b/src/lib/ps2_iop_host.cpp
  #if defined(_WIN32)
      std::FILE *stream = ::_wfopen(hostPath.c_str(), L"rb");
  #else
-@@ -529,6 +537,19 @@
-                                          commandId,
-                                          packet,
+@@ -531,8 +542,33 @@
                                           packetSize);
-+}
-+
+ }
+ 
 +uint32_t PS2IopHostAdapter::eeRpcServer(uint32_t sid)
 +{
 +    return ps2_syscalls::findEeRpcServer(sid);
@@ -12370,9 +12456,25 @@ diff -urN a/src/lib/ps2_iop_host.cpp b/src/lib/ps2_iop_host.cpp
 +                               ? m_activeRdram
 +                               : m_runtime.memory().getRDRAM();
 +    return ps2_syscalls::callEeRpcServer(rdram, &m_runtime, serverAddress, function, data, size);
- }
- 
++}
++
  void PS2IopHostAdapter::log(ps2x::iop::LogLevel level, std::string_view message)
+ {
++    // The game's sound and disc modules print a line at every step (thousands of them); the first
++    // few of each kind say as much. Warnings and errors all stay.
++    if (level != ps2x::iop::LogLevel::Warning && level != ps2x::iop::LogLevel::Error)
++    {
++        static std::mutex mutex;
++        static std::unordered_map<std::string, int> seen;
++        std::lock_guard<std::mutex> lock(mutex);
++        if (seen.size() > 4096u || ++seen[std::string(message)] > 3)
++            return;
++    }
++    while (!message.empty() && (message.back() == '\n' || message.back() == '\r'))
++        message.remove_suffix(1);
+     const char *prefix = "[ps2xIOP]";
+     if (level == ps2x::iop::LogLevel::Warning)
+     {
 diff -urN a/src/lib/ps2_iop_host.h b/src/lib/ps2_iop_host.h
 --- a/src/lib/ps2_iop_host.h	2026-12-13 05:29:32
 +++ b/src/lib/ps2_iop_host.h	2026-12-27 19:05:47
@@ -14857,8 +14959,8 @@ diff -urN a/src/lib/ps2_mpeg2_vlc.h b/src/lib/ps2_mpeg2_vlc.h
 \ No newline at end of file
 diff -urN a/src/lib/ps2_overlay.cpp b/src/lib/ps2_overlay.cpp
 --- a/src/lib/ps2_overlay.cpp	1970-01-01 09:00:00
-+++ b/src/lib/ps2_overlay.cpp	2026-12-30 19:51:04
-@@ -0,0 +1,289 @@
++++ b/src/lib/ps2_overlay.cpp	2026-12-30 22:59:31
+@@ -0,0 +1,292 @@
 +#include "runtime/ps2_overlay.h"
 +#include "ps2_host_backend.h"
 +#include "raymath.h"
@@ -15101,7 +15203,10 @@ diff -urN a/src/lib/ps2_overlay.cpp b/src/lib/ps2_overlay.cpp
 +        return;
 +
 +    // The whole panel, borders included: the picture is 448 rows of 480, the counter goes below it.
-+    rlDrawRenderBatchActive();
++    // In a batch of its own: a second one through raylib's writes to a buffer the GPU is reading the
++    // picture's corners from, and waits for it (5-13 ms on the RG DS).
++    static rlRenderBatch batch = rlLoadRenderBatch(4, 512);
++    rlSetRenderBatchActive(&batch); // sends what is there so far
 +    GLint view[4];
 +    glGetIntegerv(GL_VIEWPORT, view);
 +    const int w = view[2] + 2 * view[0], h = view[3] + 2 * view[1];
@@ -15143,7 +15248,7 @@ diff -urN a/src/lib/ps2_overlay.cpp b/src/lib/ps2_overlay.cpp
 +        text(help, bx + boxW - 20.0f - width(help, hs), by + boxH - 24.0f, hs, Color{180, 190, 210, 255});
 +    }
 +
-+    rlDrawRenderBatchActive();
++    rlSetRenderBatchActive(nullptr);
 +    rlViewport(view[0], view[1], view[2], view[3]);
 +    rlSetMatrixProjection(projection);
 +    rlSetMatrixModelview(modelview);
@@ -15179,9 +15284,10 @@ diff -urN a/src/lib/ps2_pad.cpp b/src/lib/ps2_pad.cpp
              clearBit(PAD_R3);
 diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
 --- a/src/lib/ps2_runtime.cpp	2026-12-13 09:49:10
-+++ b/src/lib/ps2_runtime.cpp	2026-12-30 20:46:45
-@@ -1,5 +1,8 @@
++++ b/src/lib/ps2_runtime.cpp	2026-12-30 23:14:40
+@@ -1,5 +1,9 @@
 +#include "runtime/ps2_overlay.h"
++#include "runtime/ps2_thread_priority.h"
 +#include "runtime/ps2_vif_thread.h"
  #include "runtime/ps2_pace_log.h"
  #include "ps2_runtime.h"
@@ -15189,7 +15295,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
  #include "runtime/ps2_snapshot.h"
  #include "ps2_overlays.h"
  #include "ps2_log.h"
-@@ -9,7 +12,7 @@
+@@ -9,7 +13,7 @@
  #include "ps2_runtime_macros.h"
  #include "runtime/gs/gs_frontend.h"
  #include "runtime/gs/gs_gpu_backend.h"
@@ -15198,7 +15304,15 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
  #include "runtime/ps2_fastforward.h"
  #include "ThreadNaming.h"
  #include "ps2_watchdog.h"
-@@ -35,6 +38,8 @@
+@@ -26,6 +30,7 @@
+ #include "ps2x/iop/iop_subsystem.h"
+ #include "runtime/ps2_spu2_output.h"
+ 
++#include <filesystem>
+ #include <iostream>
+ #include <stdexcept>
+ #include <fstream>
+@@ -35,6 +40,8 @@
  #include <cstdlib>
  #include <limits>
  #include <chrono>
@@ -15207,7 +15321,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
  #include <atomic>
  #include <thread>
  #include <unordered_map>
-@@ -101,6 +106,22 @@
+@@ -101,6 +108,22 @@
  
  namespace
  {
@@ -15230,7 +15344,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      // PS2X_UNWIND_LOG=<n>: log the first n checkpoint unwinds that pass a call with ctx->pc at
      // the callee's entry (dispatchGuestBranch); before that case was handled they were taken
      // for returns. Off by default: one branch on a rare path.
-@@ -125,6 +146,11 @@
+@@ -125,6 +148,11 @@
  
      constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
      constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
@@ -15242,7 +15356,32 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
      constexpr uint32_t kGuestHeapHardLimit = 0x01F00000u;
  
-@@ -764,7 +790,12 @@
+@@ -432,11 +460,23 @@
+ // [run:tick] lines: 60 Hz, or 60 x PS2X_FASTFORWARD so the presenter keeps up with a sped-up
+ // guest clock. 0 = unthrottled (unlimited fast-forward with a window). Headless, unlimited
+ // fast-forward paces at 60 x the busy scale instead of spinning.
++#if defined(PLATFORM_DRM)
++constexpr bool kPanelPaces = true;
++#else
++constexpr bool kPanelPaces = false;
++#endif
+ static int hostLoopTargetFps(bool headless)
+ {
+     const ps2x::ff::Settings &ff = ps2x::ff::settings();
+     if (!ff.active)
+-        return 60;
++    {
++        // Showing a picture on a panel of its own waits for that panel's next refresh. A limiter at the
++        // same rate then sleeps a little past the refresh, over and over, and a picture in every two
++        // comes a whole refresh late (46 instead of 60 a second on the RG DS). Above that rate it only
++        // keeps the loop from running away where nothing waits.
++        static const bool panel = GetMonitorRefreshRate(0) >= 55 && GetMonitorRefreshRate(0) <= 61;
++        return !headless && kPanelPaces && panel ? 75 : 60;
++    }
+     if (ff.unlimited && !headless)
+         return 0;
+     return static_cast<int>(60.0 * ff.factor);
+@@ -764,7 +804,12 @@
  
  uint32_t PS2Runtime::allocateIopMemory(uint32_t size, uint32_t alignment)
  {
@@ -15256,7 +15395,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
  }
  
  bool PS2Runtime::freeIopMemory(uint32_t address)
-@@ -795,6 +826,288 @@
+@@ -795,6 +840,288 @@
      return m_iopSubsystem && m_iopSubsystem->isMemoryRange(address, size);
  }
  
@@ -15545,7 +15684,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
  bool PS2Runtime::syncCoreSubsystems()
  {
      uint8_t *const rdram = m_memory.getRDRAM();
-@@ -811,13 +1124,39 @@
+@@ -811,13 +1138,39 @@
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
      if (m_gs.asyncEnabled())
@@ -15585,7 +15724,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                       if (!cpuContext)
                                       {
-@@ -827,6 +1166,7 @@
+@@ -827,6 +1180,7 @@
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -15593,7 +15732,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
                                       m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                     m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                     m_gs, &m_memory, startPC, top, itop, 65536);
-@@ -836,6 +1176,11 @@
+@@ -836,6 +1190,11 @@
                                           (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
      m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
                                   {
@@ -15605,7 +15744,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                       if (!cpuContext)
                                       {
-@@ -845,6 +1190,7 @@
+@@ -845,6 +1204,7 @@
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -15613,7 +15752,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
                                       m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, top, itop, 65536);
-@@ -939,6 +1285,10 @@
+@@ -939,6 +1299,10 @@
          if (m_spu2Output && m_iopSubsystem)
          {
              ps2x::audio::Spu2Output *output = m_spu2Output.get();
@@ -15624,7 +15763,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
              m_iopSubsystem->setAudioOutput([output](const int16_t *frames, size_t count)
                                             { output->onFrames(frames, count); });
          }
-@@ -960,6 +1310,8 @@
+@@ -960,6 +1324,8 @@
          }
          // PS2X_FASTFORWARD: the window loop must not throttle a sped-up guest clock.
          SetTargetFPS(hostLoopTargetFps(false));
@@ -15633,7 +15772,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
          if (m_debugUiInitCallback && !ps2x::headless::active())
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -1285,6 +1637,7 @@
+@@ -1285,6 +1651,7 @@
          normalized.mcRoot = normalized.elfDirectory / "mc0";
      }
  
@@ -15641,7 +15780,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      runtimeIoPaths() = normalized;
  }
  
-@@ -1633,6 +1986,10 @@
+@@ -1633,6 +2000,10 @@
  {
      ctx->pc = targetPc;
      const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
@@ -15652,7 +15791,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
  
      // Every inter-function transfer is also a deterministic EE safe point.
      // Backward edges inside generated functions use eeCheckpointDue(), while
-@@ -1658,6 +2015,7 @@
+@@ -1658,6 +2029,7 @@
          }
  
          ctx->pc = targetPc;
@@ -15660,7 +15799,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
          return false;
      }
  
-@@ -1685,6 +2043,7 @@
+@@ -1685,6 +2057,7 @@
  
      pushDispatchPc(targetPc); // as lookupFunction() does: the history in missing-function reports
      const uint32_t entryPc = ctx->pc;
@@ -15668,7 +15807,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      if (ps2x_calltrace::active()) [[unlikely]]
      {
          const bool traced = traceGuestCall(ctx, targetPc, sourcePc, true);
-@@ -1724,6 +2083,8 @@
+@@ -1724,6 +2097,8 @@
  
      if (ctx->pc == entryPc)
      {
@@ -15677,7 +15816,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
          ctx->pc = fallthroughPc;
      }
  
-@@ -2022,12 +2383,12 @@
+@@ -2022,12 +2397,12 @@
      }
  
      const uint32_t normalizedAlignment = normalizeGuestHeapAlignment(alignment);
@@ -15692,7 +15831,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      if (allocSize == 0u)
      {
          return 0u;
-@@ -2181,13 +2542,13 @@
+@@ -2181,13 +2556,13 @@
          return 0u;
      }
  
@@ -15708,7 +15847,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
  
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
      ensureGuestHeapInitializedLocked();
-@@ -2337,8 +2698,14 @@
+@@ -2337,8 +2712,14 @@
      }
  }
  
@@ -15724,7 +15863,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      try
      {
          return m_memory.read8(vaddr);
-@@ -2350,8 +2717,14 @@
+@@ -2350,8 +2731,14 @@
      }
  }
  
@@ -15740,7 +15879,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      try
      {
          return m_memory.read16(vaddr);
-@@ -2363,8 +2736,14 @@
+@@ -2363,8 +2750,14 @@
      }
  }
  
@@ -15756,7 +15895,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      try
      {
          return m_memory.read32(vaddr);
-@@ -2376,8 +2755,14 @@
+@@ -2376,8 +2769,14 @@
      }
  }
  
@@ -15772,7 +15911,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      try
      {
          return m_memory.read64(vaddr);
-@@ -2389,8 +2774,14 @@
+@@ -2389,8 +2788,14 @@
      }
  }
  
@@ -15788,7 +15927,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      try
      {
          return m_memory.read128(vaddr);
-@@ -2402,8 +2793,13 @@
+@@ -2402,8 +2807,13 @@
      }
  }
  
@@ -15803,7 +15942,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
      try
      {
-@@ -2415,8 +2811,13 @@
+@@ -2415,8 +2825,13 @@
      }
  }
  
@@ -15818,7 +15957,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      ps2TraceGuestWrite(rdram, vaddr, 2u, value, 0u, "WRITE16", ctx);
      try
      {
-@@ -2428,8 +2829,13 @@
+@@ -2428,8 +2843,13 @@
      }
  }
  
@@ -15833,7 +15972,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
      try
      {
-@@ -2442,8 +2848,13 @@
+@@ -2442,8 +2862,13 @@
      }
  }
  
@@ -15848,7 +15987,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
      try
      {
-@@ -2455,8 +2866,13 @@
+@@ -2455,8 +2880,13 @@
      }
  }
  
@@ -15863,7 +16002,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      alignas(16) uint64_t _parts[2];
      _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
      ps2TraceGuestWrite(rdram, vaddr, 16u, _parts[0], _parts[1], "WRITE128", ctx);
-@@ -2533,6 +2949,11 @@
+@@ -2533,6 +2963,11 @@
      m_eeScheduler->postEvent(event);
  }
  
@@ -15875,7 +16014,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
  bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
  {
      return m_eeScheduler->checkpointDue(cycles);
-@@ -2746,7 +3167,7 @@
+@@ -2746,7 +3181,7 @@
  
      // Debug aids (ps2_guest_names.h, ps2_call_trace.h, ps2_crash.h).
      ps2x_names::setGuestMemory(m_memory.getRDRAM());
@@ -15884,7 +16023,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      ps2x_crash::install([this]()
                          { return crashGuestReport(); }); // no-op when initialize() installed it
      // PS2X_SNAPSHOT_LOAD restores the whole state here, before the game thread exists;
-@@ -2838,10 +3259,18 @@
+@@ -2838,10 +3273,32 @@
          return value && *value ? std::atof(value) : 2.0;
      }();
      auto perfLast = runStart;
@@ -15894,6 +16033,20 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      uint64_t perfHostFrames = 0;
      double perfWorstMs = 0.0;
 +    double maxLatch = 0, maxDraw = 0, maxSwap = 0;
++    const std::string gpuClock = []() -> std::string
++    {
++        std::error_code none;
++        for (const auto &entry : std::filesystem::directory_iterator("/sys/class/devfreq", none))
++            if (entry.path().extension() == ".gpu")
++                return entry.path().string() + "/cur_freq";
++        return "/dev/null";
++    }();
++    // For the [slow] lines: where the guest was at every host frame, frames shown late, the GS counters.
++    std::vector<uint32_t> slowPcs;
++    int slowLate = 0, slowPictures = 0;
++    uint64_t slowPictureTick = 0;
++    ps2x::gsgpu::Stats slowStats;
++    ps2x::threads::raise(-10); // shows a picture 60 times a second and is late at once if it has to queue for a core
 +    auto phaseStart = runStart;
 +    auto phase = [&](double &peak) {
 +        if (perfPeriod <= 0) return;
@@ -15904,7 +16057,13 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
      auto perfFrameStart = runStart;
      m_gs.takeAsyncBusyUs();
      if (headless)
-@@ -2862,36 +3291,74 @@
+@@ -2859,39 +3316,118 @@
+             perfFrameStart = now;
+             perfWorstMs = std::max(perfWorstMs, frameMs);
+             ++perfHostFrames;
++            slowLate += frameMs > 25.0;
++            if (const R5900Context *ctx = m_activeGuestContext.load(std::memory_order_relaxed); ctx && slowPcs.size() < 512u)
++                slowPcs.push_back(getRegU32(ctx, 31));
              const double dt = std::chrono::duration<double>(now - perfLast).count();
              if (dt >= perfPeriod)
              {
@@ -15916,8 +16075,9 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
 +                char line[640];
                  int n = std::snprintf(line, sizeof(line),
 -                                      "[perf] t=%.0fs fps=%.1f vblank/s=%.1f host=%.1f worst=%.1fms gs=%s gsbusy=%.0f%%",
-+                                      "[perf] t=%.0fs fps=%.1f vblank/s=%.1f host=%.1f worst=%.1fms gs=%s gsbusy=%.0f%% vuWall=%.1f%%",
-                                       std::chrono::duration<double>(now - runStart).count(),
+-                                      std::chrono::duration<double>(now - runStart).count(),
++                                      "[perf] t=%.0fs tick=%llu fps=%.1f vblank/s=%.1f host=%.1f worst=%.1fms gs=%s gsbusy=%.0f%% vuWall=%.1f%%",
++                                      std::chrono::duration<double>(now - runStart).count(), static_cast<unsigned long long>(vsync),
                                        static_cast<double>(flips - perfLastFlips) / dt,
                                        static_cast<double>(vsync - perfLastVsync) / dt,
                                        static_cast<double>(perfHostFrames) / dt, perfWorstMs,
@@ -15933,6 +16093,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
                  if (ps2x::gsgpu::Active() && n > 0 && n < static_cast<int>(sizeof(line)))
                  {
                      const ps2x::gsgpu::Stats st = ps2x::gsgpu::TakeStats();
++                    slowStats = st;
                      std::snprintf(line + n, sizeof(line) - static_cast<size_t>(n),
 -                                  " prims/s=%.0f draws/s=%.0f flush/s=%.0f readback=%llu upload=%llu tex=%llu(%lluK texels) fb=%llu progs=%llu",
 +                                  " prims/s=%.0f draws/s=%.0f flush/s=%.0f readback=%llu upload=%llu tex=%llu(%lluK texels) fb=%llu progs=%llu presents=%llu patch=%llu savedK=%llu gpuwait=%.0f%% img=%lluK same=%lluK latchMaxMs=%.1f drawMaxMs=%.1f swapMaxMs=%.1f",
@@ -15961,8 +16122,8 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
 +                    return value;
 +                };
 +                if (const size_t used = std::strlen(line); used + 1u < sizeof(line))
-+                    std::snprintf(line + used, sizeof(line) - used, " cpuMHz=%ld tempC=%ld",
-+                                  sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000,
++                    std::snprintf(line + used, sizeof(line) - used, " cpuMHz=%ld gpuMHz=%ld tempC=%ld",
++                                  sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000, sysfs(gpuClock.c_str()) / 1000000,
 +                                  sysfs("/sys/class/thermal/thermal_zone0/temp") / 1000);
 +                if (m_vu1.statsEnabled()) {
 +                    for (const auto &slot : m_vu1.programStats()) {
@@ -15976,6 +16137,43 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
 +                    }
 +                }
                  std::cout << line << std::endl;
++                {
++                    // A slow stretch says by itself what held it up: tools/srw-log.py reads these lines.
++                    const double fps = static_cast<double>(flips - perfLastFlips) / dt, vblanks = static_cast<double>(vsync - perfLastVsync) / dt;
++                    const double busy = 100.0 * static_cast<double>(gsBusyUs) / (dt * 1.0e6), wait = static_cast<double>(slowStats.gpuWaitUs) / (dt * 1.0e4);
++                    if (perfHostFrames > 1u && (fps < 57.0 || vblanks < 58.0 || perfWorstMs > 25.0) && vsync > 300u)
++                    {
++                        const char *why = wait >= 10.0                                               ? "gpu"
++                                          : slowStats.readbackPages > 4u * (slowStats.presents + 1u) ? "readback"
++                                          : slowStats.programs                                       ? "shader"
++                                          : busy >= 85.0                                             ? "draw-thread"
++                                          : vblanks < 58.0                                           ? "game"
++                                          : static_cast<double>(perfHostFrames) / dt < 59.0          ? "display"
++                                                                                                     : "game-rate";
++                        std::sort(slowPcs.begin(), slowPcs.end());
++                        std::vector<std::pair<int, uint32_t>> top;
++                        for (size_t i = 0, j; i < slowPcs.size(); i = j)
++                        {
++                            for (j = i; j < slowPcs.size() && slowPcs[j] == slowPcs[i]; ++j) {}
++                            top.emplace_back(static_cast<int>(j - i), slowPcs[i]);
++                        }
++                        std::sort(top.rbegin(), top.rend());
++                        std::ostringstream out;
++                        out << "[slow] tick=" << vsync << " why=" << why << " late=" << slowLate << " game=";
++                        for (size_t i = 0; i < top.size() && i < 3u; ++i)
++                            out << (i ? "," : "") << std::hex << "0x" << top[i].second << std::dec << ":" << 100 * top[i].first / static_cast<int>(slowPcs.size()) << "%";
++                        std::cout << out.str() << std::endl;
++                        // What the picture is made of, when drawing it is the trouble; once in a while.
++                        if ((wait >= 10.0 || busy >= 85.0 || static_cast<double>(perfHostFrames) / dt < 50.0) && fps < 50.0 && (slowPictures == 0 || vsync > slowPictureTick + 600u) && slowPictures < 40)
++                        {
++                            ++slowPictures;
++                            slowPictureTick = vsync;
++                            ps2x::gsgpu::DescribeNextPicture(vsync);
++                        }
++                    }
++                    slowPcs.clear();
++                    slowLate = 0;
++                }
                  perfLast = now;
                  perfLastFlips = flips;
                  perfLastVsync = vsync;
@@ -15985,7 +16183,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
              }
          }
          if (const char *why = ps2x::headless::pollStopRequest())
-@@ -3021,7 +3488,9 @@
+@@ -3021,7 +3557,9 @@
  
          uint32_t presentWidth = FB_WIDTH;
          uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -15995,7 +16193,7 @@ diff -urN a/src/lib/ps2_runtime.cpp b/src/lib/ps2_runtime.cpp
  
          BeginDrawing();
          ClearBackground(BLACK);
-@@ -3059,12 +3528,15 @@
+@@ -3059,12 +3597,15 @@
          {
              m_debugUiDrawCallback(*this, m_debugUiUserData);
          }
@@ -16104,16 +16302,17 @@ diff -urN a/src/lib/ps2_snapshot.cpp b/src/lib/ps2_snapshot.cpp
          w.beginSection("IOPS");
 diff -urN a/src/lib/ps2_spu2_output.cpp b/src/lib/ps2_spu2_output.cpp
 --- a/src/lib/ps2_spu2_output.cpp	2026-12-13 05:29:32
-+++ b/src/lib/ps2_spu2_output.cpp	2026-12-26 17:50:52
-@@ -1,5 +1,7 @@
++++ b/src/lib/ps2_spu2_output.cpp	2026-12-30 22:59:31
+@@ -1,5 +1,8 @@
  #include "runtime/ps2_spu2_output.h"
++#include "runtime/ps2_thread_priority.h"
  
 +#include <cstdio>
 +#include <chrono>
  #include <algorithm>
  #include <cmath>
  #include <cstdlib>
-@@ -214,6 +216,144 @@
+@@ -214,6 +217,144 @@
          return pop(out, count, consume);
      }
  
@@ -16258,7 +16457,15 @@ diff -urN a/src/lib/ps2_spu2_output.cpp b/src/lib/ps2_spu2_output.cpp
      // ---- settings / stats ----
  
      Spu2OutputSettings parseSpu2OutputSettings(const char *wavEnv, const char *hostEnv)
-@@ -264,7 +404,23 @@
+@@ -258,13 +399,31 @@
+ 
+         void hostStreamCallback(void *buffer, unsigned int frames)
+         {
++            static thread_local const bool first = (ps2x::threads::raise(-15), true);
++            (void)first;
+             StereoFrameRing *ring = g_hostRing.load(std::memory_order_acquire);
+             if (!ring)
+             {
                  std::memset(buffer, 0, static_cast<size_t>(frames) * 4u);
                  return;
              }
@@ -16283,7 +16490,7 @@ diff -urN a/src/lib/ps2_spu2_output.cpp b/src/lib/ps2_spu2_output.cpp
          }
  #endif
      }
-@@ -301,9 +457,9 @@
+@@ -301,9 +460,9 @@
  #else
          if (g_hostRing.load() != nullptr || !IsAudioDeviceReady())
              return false;
@@ -16296,7 +16503,7 @@ diff -urN a/src/lib/ps2_spu2_output.cpp b/src/lib/ps2_spu2_output.cpp
          g_hostRing.store(m_ring.get(), std::memory_order_release);
          // raylib 5.5 has no per-stream buffer size: set the default for this one load
          // (1024 frames, ~21 ms per sub-buffer) and put it back to raylib's own default (0 =
-@@ -320,6 +476,26 @@
+@@ -320,6 +479,26 @@
          SetAudioStreamCallback(g_stream, hostStreamCallback);
          PlayAudioStream(g_stream);
          m_hostStarted = true;
