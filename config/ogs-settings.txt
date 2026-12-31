@@ -3,3 +3,10 @@
 SRWZ_LATE_CHAIN=1
 # Text is one small texture and one draw a letter: gather the letters.
 SRWZ_GLYPH_SHEET=1
+# The GL calls on a thread of their own take a third off the GS thread where a battle draws most (it was full there: 32-50 fps).
+SRWZ_GL_THREAD=1
+# Pictures the GPU may still have to draw. With 2 the window's own copy waits behind them: 46-54 pictures a second reach
+# the panel in the attack scene 71600, 59-60 with 1 (1416 MHz, started from the menu, pictures taken at every flip).
+SRWZ_PICTURES_AHEAD=1
+# With these the battles fell to 31 fps beside the GL thread.
+PS2X_THREAD_PRIORITY=0

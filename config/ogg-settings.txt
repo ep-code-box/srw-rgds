@@ -3,3 +3,5 @@
 SRWZ_LATE_CHAIN=1
 # Text is one small texture and one draw a letter: gather the letters.
 SRWZ_GLYPH_SHEET=1
+# One picture ahead of the GPU: with two the window misses its turn in heavy scenes (25500: 47-50 shown, with one 55).
+SRWZ_PICTURES_AHEAD=1

@@ -15,10 +15,11 @@ GAMES = {
     # text_end: after the last jr ra and its delay slot; VU code and data follow.
     # symbols: the boot file still has its sections and symbol table, so it is analysed as it is.
     # guest: C library functions that stay the game's own code: these take doubles in 64-bit a0, the runtime's handlers floats in f12.
+    # general: more settings of the translator (ps2recomp/types.h says what they do).
     # patch: what the Korean patch put into the data area, or (ogs, ogg) the static initialisers behind the data. segment: and behind the largest overlay.
     'alpha3': dict(boot='SLPS_255.37', text_end=0x396aa8, patch=(0x505100, 0x5055b0), segment=0x84be00),
     'alpha2': dict(boot='SLPS_252.28', text_end=0x2dd388, patch=(0x454000, 0x454b00)),
-    'ogs': dict(boot='SLPS_257.33', text_end=0x490ff4, patch=(0x55b280, 0x579e3c)),
+    'ogs': dict(boot='SLPS_257.33', text_end=0x490ff4, patch=(0x55b280, 0x579e3c), general='direct_calls = true\nfuse_vu0_transform = true\n'),
     'ogg': dict(boot='SLPS_258.36', text_end=0x2a5638, patch=(0x2f6280, 0x30aec0)),
     'best-kr': dict(boot='SLPS_732.70', text_end=0x3ef870),  # SRW Z itself: translated by recompile_best.py, which uses the rules here
     'impact': dict(boot='SLPS_251.04', text_end=0x24f3cc, symbols=True),
@@ -204,7 +205,7 @@ def boot():
     with open('analysis.log', 'w') as log:
         subprocess.run([host / 'ps2xAnalyzer/ps2_analyzer', work / 'analysis.elf', 'analyzer.toml'], stdout=log, stderr=subprocess.STDOUT, check=True)
     text = Path('analyzer.toml').read_text().split('[patches]')[0]
-    text = text.replace('[general]', '[general]\noutput_group_bytes = 0x2000\nresume_into_owner = true\nlean_codegen = true\nsplit_bound_functions = true', 1)
+    text = text.replace('[general]', '[general]\noutput_group_bytes = 0x2000\nresume_into_owner = true\nlean_codegen = true\nsplit_bound_functions = true\n' + game.get('general', ''), 1)
     hand = root / f'config/{name}-bindings.txt'  # name@0xADDRESS lines
     if hand.exists():
         names = [l.split()[0] for l in hand.read_text().splitlines() if l.strip() and l[0] != '#']
