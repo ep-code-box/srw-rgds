@@ -1,0 +1,372 @@
+--- a/CMakeLists.txt	2026-12-11 05:21:25
++++ b/CMakeLists.txt	2026-12-13 19:23:45
+@@ -36,6 +36,25 @@
+ #-------------------------------------------------------------------------------
+ # Include specific module
+ include(BuildParameters)
++if(ARMSX2_RGDS)
++	# Buildroot supplies the system/image libraries. These frontend dependencies
++	# have no packages in BananaLinux's pinned Buildroot release; use the copies
++	# already pinned in this source tree rather than introduce floating downloads.
++	set(BUILD_SHARED_LIBS OFF)
++	set(SDL_SHARED OFF CACHE BOOL "" FORCE)
++	set(SDL_STATIC ON CACHE BOOL "" FORCE)
++	set(SDL_TESTS OFF CACHE BOOL "" FORCE)
++	set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
++	set(SDL_UNIX_CONSOLE_BUILD ON CACHE BOOL "" FORCE)
++	set(SDL_AUDIO OFF CACHE BOOL "" FORCE)
++	set(SDL_VIDEO OFF CACHE BOOL "" FORCE)
++	set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
++	set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
++	set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
++	add_subdirectory(platforms/android/app/src/main/cpp/3rdparty/sdl3 EXCLUDE_FROM_ALL)
++	add_subdirectory(3rdparty/plutovg EXCLUDE_FROM_ALL)
++	add_subdirectory(3rdparty/plutosvg EXCLUDE_FROM_ALL)
++endif()
+ include(SearchForStuff)
+ 
+ # Must be done after SearchForStuff
+@@ -95,6 +114,11 @@
+ 	add_subdirectory(pcsx2-vurunner EXCLUDE_FROM_ALL)
+ endif()
+ 
++# armvu: VU1 microVU JIT as a shared library for the SRW Z native port.
++if(ENABLE_RECOMPILER_TEST_HOOKS)
++	add_subdirectory(armvu EXCLUDE_FROM_ALL)
++endif()
++
+ # SDL3 / kmsdrm frontend (handheld target)
+ if(UNIX AND NOT APPLE)
+ 	if(ENABLE_SDL_FRONTEND)
+diff -urN a/cmake/BuildParameters.cmake b/cmake/BuildParameters.cmake
+--- a/cmake/BuildParameters.cmake	2026-12-11 05:21:25
++++ b/cmake/BuildParameters.cmake	2026-12-12 13:43:04
+@@ -48,6 +48,13 @@
+ # has no context at all. Off by default, because a desktop asking for ES gets a
+ # renderer with fewer features than it could have had.
+ option(USE_GLES "Ask the host for an OpenGL ES context rather than desktop GL" OFF)
++option(ARMSX2_RGDS "Conservative RG DS / BananaLinux libretro defaults" OFF)
++if(ARMSX2_RGDS AND (NOT ENABLE_LIBRETRO OR NOT USE_GLES OR USE_VULKAN))
++	message(FATAL_ERROR "ARMSX2_RGDS requires ENABLE_LIBRETRO=ON, USE_GLES=ON and USE_VULKAN=OFF")
++endif()
++if(ARMSX2_RGDS AND NOT USE_CLANG)
++	message(FATAL_ERROR "ARMSX2_RGDS requires Clang: the ARM64 JIT relies on preserve_most")
++endif()
+ 
+ #-------------------------------------------------------------------------------
+ # Path and lib option
+diff -urN a/cmake/SearchForStuff.cmake b/cmake/SearchForStuff.cmake
+--- a/cmake/SearchForStuff.cmake	2026-12-11 05:21:25
++++ b/cmake/SearchForStuff.cmake	2026-12-12 11:50:29
+@@ -17,7 +17,9 @@
+ find_package(Zstd 1.5.5 REQUIRED)
+ find_package(LZ4 REQUIRED)
+ find_package(WebP REQUIRED) # v1.3.2, spews an error on Linux because no pkg-config.
+-find_package(SDL3 3.2.6 REQUIRED)
++if(NOT TARGET SDL3::SDL3)
++	find_package(SDL3 3.2.6 REQUIRED)
++endif()
+ find_package(Freetype 2.10 REQUIRED) # 2.10 is the first with COLRv0 support, which we need for rendering emoji
+ 
+ # No CONFIG keyword above, so that's Module-mode find_package(Freetype) resolving
+@@ -89,8 +91,12 @@
+ endif()
+ unset(FREETYPE_NEEDS_HARFBUZZ)
+ unset(FREETYPE_LIBRARY_EXT)
+-find_package(plutovg 1.1.0 REQUIRED)
+-find_package(plutosvg 0.0.7 REQUIRED)
++if(NOT TARGET plutovg::plutovg)
++	find_package(plutovg 1.1.0 REQUIRED)
++endif()
++if(NOT TARGET plutosvg::plutosvg)
++	find_package(plutosvg 0.0.7 REQUIRED)
++endif()
+ # NOT taking upstream's find_package(ryml): we re-vendor rapidyaml in-tree (see the
+ # add_subdirectory note further down) precisely so handheld and cross builds stay
+ # self-contained. Upstream un-bundled it; we deliberately did not follow.
+diff -urN a/pcsx2/Gif_Unit.cpp b/pcsx2/Gif_Unit.cpp
+--- a/pcsx2/Gif_Unit.cpp	2026-12-11 05:21:25
++++ b/pcsx2/Gif_Unit.cpp	2026-12-13 19:23:20
+@@ -15,6 +15,7 @@
+ namespace gif_test_hooks
+ {
+ 	std::vector<u8>* g_path1_sink = nullptr;
++	void (*g_path1_flush)() = nullptr;
+ 	bool g_force_path1_busy = false;
+ 	std::vector<GsPacket>* g_gs_packet_sink = nullptr;
+ }
+diff -urN a/pcsx2/Gif_Unit.h b/pcsx2/Gif_Unit.h
+--- a/pcsx2/Gif_Unit.h	2026-12-11 05:21:25
++++ b/pcsx2/Gif_Unit.h	2026-12-13 19:23:20
+@@ -207,6 +207,8 @@
+ 	// this pointer. Both entry points feed it — see Gif_Path::CopyGSPacketData
+ 	// and Gif_Unit::TransferGSPacketData.
+ 	extern std::vector<u8>* g_path1_sink;
++	// armvu: called after each complete XGKICK transfer was appended to g_path1_sink.
++	extern void (*g_path1_flush)();
+ 
+ 	// When true, Gif_Unit::checkPaths(p1=true, ...) reports path 1 as busy.
+ 	// Used by EeVu1Vif's Mscalf-stall test to force the GIF-busy code path.
+@@ -701,6 +703,8 @@
+ 			}
+ 			gif_test_hooks::g_path1_sink->insert(
+ 				gif_test_hooks::g_path1_sink->end(), pMem, pMem + size);
++			if (gif_test_hooks::g_path1_flush)
++				gif_test_hooks::g_path1_flush();
+ 			return size;
+ 		}
+ #endif
+diff -urN a/pcsx2-libretro/CMakeLists.txt b/pcsx2-libretro/CMakeLists.txt
+--- a/pcsx2-libretro/CMakeLists.txt	2026-12-11 05:21:25
++++ b/pcsx2-libretro/CMakeLists.txt	2026-12-12 11:54:07
+@@ -15,6 +15,13 @@
+ target_sources(pcsx2-libretro PRIVATE
+ 	Main.cpp
+ )
++if(ARMSX2_RGDS)
++	target_compile_definitions(pcsx2-libretro PRIVATE ARMSX2_RGDS=1)
++	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++		# A core must load on the handheld without relying on frontend internals.
++		target_link_options(pcsx2-libretro PRIVATE "-Wl,--no-undefined")
++	endif()
++endif()
+ 
+ target_include_directories(pcsx2-libretro PRIVATE
+ 	"${CMAKE_BINARY_DIR}/common/include"
+diff -urN a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+--- a/pcsx2-libretro/Main.cpp	2026-12-11 05:21:25
++++ b/pcsx2-libretro/Main.cpp	2026-12-12 11:51:52
+@@ -256,8 +256,18 @@
+ 	s_base_settings = std::make_unique<INISettingsInterface>(ini_path);
+ 	Host::Internal::SetBaseSettingsLayer(s_base_settings.get());
+ 
+-	if (!ini_exists || !s_base_settings->Load() || !VMManager::Internal::CheckSettingsVersion())
++	const bool reset_config = !ini_exists || !s_base_settings->Load() || !VMManager::Internal::CheckSettingsVersion();
++	if (reset_config)
++	{
+ 		VMManager::SetDefaultSettings(*s_base_settings, true, true, true, true, true);
++#ifdef ARMSX2_RGDS
++		// Four A55 cores share the emulation, frontend, audio and driver work.
++		// Seed once; saved settings and libretro per-game options remain editable.
++		s_base_settings->SetIntValue("EmuCore/Speedhacks", "VU1ThreadChoice", static_cast<int>(ThreadSetting::Off));
++		s_base_settings->SetIntValue("EmuCore/Speedhacks", "IOPThreadChoice", static_cast<int>(ThreadSetting::Off));
++		s_base_settings->SetIntValue("EmuCore/GS", "texture_preloading", 1);
++#endif
++	}
+ 
+ 	const std::string secrets_path = Path::Combine(EmuFolders::Settings, "secrets.ini");
+ 	s_secrets_settings = std::make_unique<INISettingsInterface>(secrets_path);
+@@ -270,7 +280,13 @@
+ 	{
+ 		auto lock = Host::GetSettingsLock();
+ 		s_base_settings->SetIntValue("EmuCore/GS", "Renderer",
++#ifdef ENABLE_VULKAN
+ 			static_cast<int>(GSRendererType::VK));
++#elif defined(ENABLE_OPENGL)
++			static_cast<int>(GSRendererType::OGL));
++#else
++			static_cast<int>(GSRendererType::SW));
++#endif
+ 		s_base_settings->SetBoolValue("InputSources", "SDL", false);
+ 		// Audio goes out through retro_run pulling the stream ring; the Null
+ 		// backend keeps SPU2 mixing into the ring with no device thread.
+@@ -1065,7 +1081,11 @@
+ 		"Runs VU1, the PS2's vector unit, on its own thread. Auto lets the emulator choose for each game; the game "
+ 		"database's setting for a game beats On or Off.",
+ 		nullptr, "performance",
++#ifdef ARMSX2_RGDS
++		{{"auto", "Auto"}, {"on", "On"}, {"off", "Off"}, {nullptr, nullptr}}, "off"},
++#else
+ 		{{"auto", "Auto"}, {"on", "On"}, {"off", "Off"}, {nullptr, nullptr}}, "auto"},
++#endif
+ 	{"armsx2_instant_vu1", "Instant VU1", "Instant VU1",
+ 		"Runs VU1 programs to completion instantly instead of interleaving with the EE. "
+ 		"Fast and safe for most games.",
+@@ -1122,7 +1142,11 @@
+ 	{"armsx2_ee_cycle_rate", "EE cycle rate; 100%|50%|60%|75%|130%|180%|300%"},
+ 	{"armsx2_ee_cycle_skip", "EE cycle skip; disabled|mild|moderate|maximum"},
+ 	{"armsx2_hw_download_mode", "Hardware download mode; Accurate|Disable Readbacks|Unsynchronized|Disabled"},
++#ifdef ARMSX2_RGDS
++	{"armsx2_vu1_thread", "VU1 thread; off|auto|on"},
++#else
+ 	{"armsx2_vu1_thread", "VU1 thread; auto|on|off"},
++#endif
+ 	{"armsx2_instant_vu1", "Instant VU1; enabled|disabled"},
+ 	{"armsx2_bios", "BIOS (restart); auto"},
+ 	{"armsx2_fast_boot", "Fast boot; enabled|disabled"},
+diff -urN a/tests/ctest/core/StubHost.cpp b/tests/ctest/core/StubHost.cpp
+--- a/tests/ctest/core/StubHost.cpp	2026-12-11 05:21:25
++++ b/tests/ctest/core/StubHost.cpp	2026-12-13 19:19:41
+@@ -318,3 +318,7 @@
+ 
+ BEGIN_HOTKEY_LIST(g_host_hotkeys)
+ END_HOTKEY_LIST()
++
++void Host::SetPadVibration(u32, float, float)
++{
++}
+diff -urN a/armvu/ArmVu.cpp b/armvu/ArmVu.cpp
+--- a/armvu/ArmVu.cpp	1970-01-01 09:00:00
++++ b/armvu/ArmVu.cpp	2026-12-13 19:23:45
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: GPL-3.0+
++// armvu: ARMSX2's AArch64 microVU (VU1) behind a small C interface, for the SRW Z native port.
++// The host owns timing and the GS; this library only runs VU1 micro programs and hands every
++// XGKICK packet back through a callback.
++
++#include "harness/RecompilerTestEnvironment.h"
++
++#include "Config.h"
++#include "Gif_Unit.h"
++#include "VUmicro.h"
++#include "Vif.h"
++#include "common/FPControl.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++extern void _vuXGKICKTransfermVU(bool flush);
++
++namespace
++{
++	using KickFn = void (*)(void* user, const uint8_t* data, uint32_t size);
++	KickFn s_kick = nullptr;
++	void* s_kickUser = nullptr;
++	std::vector<u8> s_path1;
++	bool s_ready = false;
++
++	void FlushPath1()
++	{
++		if (s_kick && !s_path1.empty())
++			s_kick(s_kickUser, s_path1.data(), static_cast<uint32_t>(s_path1.size()));
++		s_path1.clear();
++	}
++
++	class ScopedFpcr
++	{
++	public:
++		ScopedFpcr()
++			: m_saved(FPControlRegister::GetCurrent())
++		{
++			FPControlRegister::SetCurrent(EmuConfig.Cpu.VU1FPCR);
++		}
++		~ScopedFpcr() { FPControlRegister::SetCurrent(m_saved); }
++
++	private:
++		FPControlRegister m_saved;
++	};
++
++	bool Running() { return (VU0.VI[REG_VPU_STAT].UL & 0x100u) != 0u; }
++} // namespace
++
++#define ARMVU_API extern "C" __attribute__((visibility("default")))
++
++ARMVU_API int armvu_version() { return 1; }
++
++// Sets up PCSX2's memory and the VU1 recompiler. flagHack: 1 = skip dead status-flag updates
++// (PCSX2's default speed hack). Returns 0 on success.
++ARMVU_API int armvu_init(int flagHack)
++{
++	if (s_ready)
++		return 0;
++	if (!recompiler_tests::RecompilerTestEnvironment::Initialize())
++		return -1;
++	EmuConfig.Cpu.Recompiler.EnableVU1 = true;
++	EmuConfig.Speedhacks.vuThread = false;
++	EmuConfig.Speedhacks.vu1Instant = true;
++	EmuConfig.Speedhacks.vuFlagHack = flagHack != 0;
++	EmuConfig.Gamefixes.XgKickHack = false;
++	CpuVU1 = &CpuMicroVU1;
++	CpuMicroVU1.Reset();
++	gif_test_hooks::g_path1_sink = &s_path1;
++	gif_test_hooks::g_path1_flush = &FlushPath1;
++	s_path1.reserve(0x4000);
++	VU0.VI[REG_VPU_STAT].UL = 0;
++	s_ready = true;
++	return 0;
++}
++
++ARMVU_API uint8_t* armvu_vu1_micro() { return VU1.Micro; }
++ARMVU_API uint8_t* armvu_vu1_mem() { return VU1.Mem; }
++
++ARMVU_API void armvu_set_kick(KickFn fn, void* user)
++{
++	s_kick = fn;
++	s_kickUser = user;
++}
++
++// The host wrote micro memory: compiled programs covering it must be checked again.
++ARMVU_API void armvu_clear(uint32_t addr, uint32_t size) { CpuMicroVU1.Clear(addr, size); }
++
++ARMVU_API void armvu_reset()
++{
++	VU0.VI[REG_VPU_STAT].UL &= ~0xFF00u;
++	CpuMicroVU1.Reset();
++	s_path1.clear();
++}
++
++// Runs VU1. startPC: byte address for MSCAL, or -1 for MSCNT (continue at TPC). A program still
++// running from an earlier call is finished first, as VIF does on hardware. Runs at most `cycles`
++// VU cycles; a program cut short is parked and the next call resumes it.
++// Returns VPU_STAT bits for VU1 (0x100 running, 0x200 D stop, 0x400 T stop).
++ARMVU_API uint32_t armvu_run(int32_t startPC, uint32_t top, uint32_t itop, uint32_t fbrst, uint32_t cycles)
++{
++	if (!s_ready)
++		return 0;
++	const ScopedFpcr fpcr;
++	VU0.VI[REG_FBRST].UL = fbrst;
++	if (Running())
++		CpuMicroVU1.Execute(cycles);
++	if (Running())
++		return VU0.VI[REG_VPU_STAT].UL & 0xFF00u;
++
++	vif1Regs.top = top & 0x3FFu;
++	vif1Regs.itop = itop & 0x3FFu;
++	VU0.VI[REG_VPU_STAT].UL = (VU0.VI[REG_VPU_STAT].UL & ~0xFF00u) | 0x100u;
++	if (startPC >= 0)
++		VU1.VI[REG_TPC].UL = (static_cast<u32>(startPC) >> 3) & 0x7FFu;
++	CpuMicroVU1.SetStartPC(VU1.VI[REG_TPC].UL << 3);
++	CpuMicroVU1.Execute(cycles);
++	if (!Running() && VU1.xgkickenable)
++		_vuXGKICKTransfermVU(true);
++	return VU0.VI[REG_VPU_STAT].UL & 0xFF00u;
++}
++
++// For snapshots and diagnostics: VF (32x4 floats), VI (32 u32 incl. control regs), ACC.
++ARMVU_API void armvu_get_regs(float* vf, uint32_t* vi, float* acc)
++{
++	for (int i = 0; i < 32; ++i)
++	{
++		for (int j = 0; j < 4; ++j)
++			vf[i * 4 + j] = VU1.VF[i].F[j];
++		vi[i] = VU1.VI[i].UL;
++	}
++	for (int j = 0; j < 4; ++j)
++		acc[j] = VU1.ACC.F[j];
++}
+diff -urN a/armvu/CMakeLists.txt b/armvu/CMakeLists.txt
+--- a/armvu/CMakeLists.txt	1970-01-01 09:00:00
++++ b/armvu/CMakeLists.txt	2026-12-13 19:23:45
+@@ -0,0 +1,15 @@
++add_library(armvu SHARED
++	ArmVu.cpp
++	${CMAKE_SOURCE_DIR}/tests/ctest/core/StubHost.cpp
++	${CMAKE_SOURCE_DIR}/tests/ctest/core/recompilers/harness/RecompilerTestEnvironment.cpp
++)
++target_include_directories(armvu PRIVATE
++	"${CMAKE_BINARY_DIR}/common/include"
++	"${CMAKE_SOURCE_DIR}/pcsx2"
++	"${CMAKE_SOURCE_DIR}/tests/ctest/core/recompilers"
++)
++target_link_libraries(armvu PRIVATE PCSX2_FLAGS PCSX2)
++# Only the armvu_* C entry points leave the library: every PCSX2 symbol stays inside, so nothing
++# collides with the host program's own names.
++target_link_options(armvu PRIVATE -Wl,--exclude-libs,ALL -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/armvu.map -Wl,-z,defs)
++set_target_properties(armvu PROPERTIES CXX_VISIBILITY_PRESET hidden)
+diff -urN a/armvu/armvu.map b/armvu/armvu.map
+--- a/armvu/armvu.map	1970-01-01 09:00:00
++++ b/armvu/armvu.map	2026-12-13 19:23:45
+@@ -0,0 +1 @@
++{ global: armvu_*; local: *; };

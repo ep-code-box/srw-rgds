@@ -1,0 +1,32 @@
+diff --git a/src/platforms/rcore_drm.c b/src/platforms/rcore_drm.c
+index eb8ef01..6bf439a 100644
+--- a/src/platforms/rcore_drm.c
++++ b/src/platforms/rcore_drm.c
+@@ -541,9 +541,27 @@ void DisableCursor(void)
+     CORE.Input.Mouse.cursorHidden = true;
+ }
+ 
++// A program may show the finished pictures itself (set after InitWindow, before the first EndDrawing): called in
++// place of what follows, with the drawing done but not swapped. crtcIndex: the CRTC's place among those of fd.
++void (*rlDrmShow)(int fd, struct gbm_surface *surface, uint32_t crtc, int crtcIndex, uint32_t connector, void *mode) = NULL;
++
+ // Swap back buffer with front buffer (screen drawing)
+ void SwapScreenBuffer(void)
+ {
++    if (rlDrmShow && platform.gbmSurface && (platform.fd != -1) && platform.connector && platform.crtc)
++    {
++        static int crtcIndex = -1;
++        if (crtcIndex < 0)
++        {
++            crtcIndex = 0;
++            drmModeRes *res = drmModeGetResources(platform.fd);
++            for (int i = 0; res && (i < res->count_crtcs); i++) if (res->crtcs[i] == platform.crtc->crtc_id) crtcIndex = i;
++            if (res) drmModeFreeResources(res);
++        }
++        rlDrmShow(platform.fd, platform.gbmSurface, platform.crtc->crtc_id, crtcIndex, platform.connector->connector_id, &platform.connector->modes[platform.modeIndex]);
++        return;
++    }
++
+     eglSwapBuffers(platform.device, platform.surface);
+ 
+     if (!platform.gbmSurface || (-1 == platform.fd) || !platform.connector || !platform.crtc) TRACELOG(LOG_ERROR, "DISPLAY: DRM initialization failed to swap");

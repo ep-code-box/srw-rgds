@@ -1,42 +1,90 @@
+diff --git a/ps2xRecomp/include/ps2recomp/code_generator.h b/ps2xRecomp/include/ps2recomp/code_generator.h
+index 4736b5a..08feacb 100644
+--- a/ps2xRecomp/include/ps2recomp/code_generator.h
++++ b/ps2xRecomp/include/ps2recomp/code_generator.h
+@@ -62,6 +62,8 @@ namespace ps2recomp
+         void setLeanCodegen(bool enabled) { m_lean = enabled ? RecompilerConfig::LeanOptions::all() : RecompilerConfig::LeanOptions{}; }
+         // ...or one trim at a time (RecompilerConfig::lean).
+         void setLeanOptions(const RecompilerConfig::LeanOptions &options) { m_lean = options; }
++        // RecompilerConfig::directCalls and fuseVu0Transform.
++        void setCallOptions(bool directCalls, bool fuseVu0Transform) { m_directCalls = directCalls; m_fuseVu0Transform = fuseVu0Transform; }
+         // The lines lean output puts after the standard includes (empty when no trim is on).
+         std::string leanIncludeLines() const;
+         // lean_codegen: true when the translated instruction `code` can reach the runtime
+@@ -93,6 +95,8 @@ namespace ps2recomp
+         std::unordered_map<uint32_t, uint32_t> m_resumeOwnerByTarget;
+         bool m_resumeIntoOwner = false;
+         RecompilerConfig::LeanOptions m_lean;
++        bool m_directCalls = false;
++        bool m_fuseVu0Transform = false;
+         // lean_codegen: set by ControlFlowEmitter while the delay slot of the branch at
+         // m_leanDelaySlotBranchPc is translated, so a memory access there publishes the
+         // delay-slot state on its slow path (raiseCop0Exception reads in_delay_slot/branch_pc).
 diff --git a/ps2xRecomp/include/ps2recomp/types.h b/ps2xRecomp/include/ps2recomp/types.h
-index 22cd535..392937b 100644
+index 22cd535..2ba3495 100644
 --- a/ps2xRecomp/include/ps2recomp/types.h
 +++ b/ps2xRecomp/include/ps2recomp/types.h
-@@ -204,6 +204,9 @@ namespace ps2recomp
+@@ -204,6 +204,15 @@ namespace ps2recomp
          // before. lean_codegen = true turns every trim on; each has its own key too
          // (lean_pc_stores, lean_memory_helpers, lean_delay_slot_flags, lean_gpr_scalar,
          // lean_zero_fold), read after lean_codegen so it can switch one trim off (or on alone).
 +        // split_bound_functions: a stub address that no call names (only a tail jump, or nothing) ends the
 +        // function it was read as a part of and starts one of its own, so that the binding takes effect.
 +        bool splitBoundFunctions = false;
++        // direct_calls: a jal to a function translated here calls it by name (PS2Runtime::callGuest) instead of
++        // looking it up; replacing a function while the game runs then does not reach such calls.
++        bool directCalls = false;
++        // fuse_vu0_transform: vmulax/vmadday/vmaddaz/vmaddw of one vector, a matrix times a vector, becomes one
++        // helper (ps2x_vu0::transform). Needs lean_pc_stores.
++        bool fuseVu0Transform = false;
          bool leanCodegen = false;
          struct LeanOptions
          {
 diff --git a/ps2xRecomp/src/lib/config_manager.cpp b/ps2xRecomp/src/lib/config_manager.cpp
-index c249a2b..82e4851 100644
+index c249a2b..b1a8c77 100644
 --- a/ps2xRecomp/src/lib/config_manager.cpp
 +++ b/ps2xRecomp/src/lib/config_manager.cpp
-@@ -51,6 +51,7 @@ namespace ps2recomp
+@@ -51,6 +51,9 @@ namespace ps2recomp
                  config.outputGroupBytes = static_cast<uint32_t>(groupBytes);
              }
              config.resumeIntoOwner = toml::find_or<bool>(general, "resume_into_owner", config.resumeIntoOwner);
 +            config.splitBoundFunctions = toml::find_or<bool>(general, "split_bound_functions", config.splitBoundFunctions);
++            config.directCalls = toml::find_or<bool>(general, "direct_calls", config.directCalls);
++            config.fuseVu0Transform = toml::find_or<bool>(general, "fuse_vu0_transform", config.fuseVu0Transform);
              config.leanCodegen = toml::find_or<bool>(general, "lean_codegen", config.leanCodegen);
              if (config.leanCodegen)
              {
-@@ -312,6 +313,7 @@ namespace ps2recomp
+@@ -312,6 +315,9 @@ namespace ps2recomp
          general["low_memory_mode"] = config.lowMemoryMode;
          general["output_group_bytes"] = static_cast<int64_t>(config.outputGroupBytes);
          general["resume_into_owner"] = config.resumeIntoOwner;
 +        general["split_bound_functions"] = config.splitBoundFunctions;
++        general["direct_calls"] = config.directCalls;
++        general["fuse_vu0_transform"] = config.fuseVu0Transform;
          general["lean_codegen"] = config.leanCodegen;
          general["lean_pc_stores"] = config.lean.pcStores;
          general["lean_memory_helpers"] = config.lean.memoryHelpers;
 diff --git a/ps2xRecomp/src/lib/control_flow_emitter.cpp b/ps2xRecomp/src/lib/control_flow_emitter.cpp
-index 264d8ca..019b466 100644
+index 264d8ca..3f773a8 100644
 --- a/ps2xRecomp/src/lib/control_flow_emitter.cpp
 +++ b/ps2xRecomp/src/lib/control_flow_emitter.cpp
-@@ -472,10 +472,10 @@ namespace ps2recomp
+@@ -293,6 +293,15 @@ namespace ps2recomp
+     void ControlFlowEmitter::emitExternalJumpDispatch(uint32_t target, StaticBranchKind kind, std::string_view indent)
+     {
+         const bool isCall = kind == StaticBranchKind::Call;
++        if (isCall && m_gen.m_directCalls && target != fallthroughPc())
++        {
++            if (const std::string functionName = m_gen.getFunctionName(target); !functionName.empty())
++            {
++                m_ss << fmt::format("{}if (!runtime->callGuest(rdram, ctx, {}, 0x{:X}u, 0x{:X}u, 0x{:X}u)) {{ return; }}\n",
++                                    indent, functionName, target, branchPc(), fallthroughPc());
++                return;
++            }
++        }
+         emitRuntimeBranchDispatch(fmt::format("0x{:X}u", target),
+                                   branchPc(),
+                                   isCall ? fallthroughPc() : 0u,
+@@ -472,10 +481,10 @@ namespace ps2recomp
              return fmt::format("GPR_U64(ctx, {}) != GPR_U64(ctx, {})", rsReg, rtReg);
          case OPCODE_BLEZ:
          case OPCODE_BLEZL:
@@ -49,7 +97,7 @@ index 264d8ca..019b466 100644
          case OPCODE_REGIMM:
              switch (m_branchInst.rt)
              {
-@@ -483,12 +483,12 @@ namespace ps2recomp
+@@ -483,12 +492,12 @@ namespace ps2recomp
              case REGIMM_BLTZL:
              case REGIMM_BLTZAL:
              case REGIMM_BLTZALL:
@@ -93,7 +141,7 @@ index 9d3b9f0..3841a13 100644
          {
              Function &func = functions[index];
 diff --git a/ps2xRecomp/src/lib/function_emitter.cpp b/ps2xRecomp/src/lib/function_emitter.cpp
-index 0bd6524..b9a80c6 100644
+index 0bd6524..9c7d35a 100644
 --- a/ps2xRecomp/src/lib/function_emitter.cpp
 +++ b/ps2xRecomp/src/lib/function_emitter.cpp
 @@ -6,6 +6,8 @@
@@ -105,7 +153,7 @@ index 0bd6524..b9a80c6 100644
  #include <algorithm>
  #include <sstream>
  #include <stdexcept>
-@@ -24,6 +26,52 @@ namespace ps2recomp
+@@ -24,6 +26,86 @@ namespace ps2recomp
              inst.function = SPECIAL_SLL;
              return inst;
          }
@@ -155,10 +203,44 @@ index 0bd6524..b9a80c6 100644
 +            }
 +            return static_cast<uint32_t>(length + 3u) / 2u;
 +        }
++
++        // fuse_vu0_transform: vmulax.xyzw ACC,a,v / vmadday.xyzw ACC,b,v / vmaddaz.xyzw ACC,c,v / vmaddw.xyzw d,e,v
++        // from `first` on, with no label inside: the one call for the four, or "".
++        std::string vu0Transform(const std::vector<Instruction> &instructions, size_t first,
++                                 const std::unordered_set<uint32_t> &internalTargets)
++        {
++            constexpr size_t kLength = 4u;
++            constexpr uint32_t kMask[kLength] = {0xFFE007FFu, 0xFFE007FFu, 0xFFE007FFu, 0xFFE0003Fu};
++            constexpr uint32_t kCode[kLength] = {0x4BE001BCu, 0x4BE000BDu, 0x4BE000BEu, 0x4BE0000Bu};
++            if (first + kLength > instructions.size())
++            {
++                return {};
++            }
++            uint32_t rows[kLength];
++            const uint32_t vector = (instructions[first].raw >> 16) & 31u;
++            for (size_t k = 0; k < kLength; ++k)
++            {
++                const Instruction &inst = instructions[first + k];
++                rows[k] = (inst.raw >> 11) & 31u;
++                if ((inst.raw & kMask[k]) != kCode[k] || ((inst.raw >> 16) & 31u) != vector || rows[k] == 0u ||
++                    inst.address != instructions[first].address + static_cast<uint32_t>(k) * 4u ||
++                    (k != 0u && internalTargets.contains(inst.address)))
++                {
++                    return {};
++                }
++            }
++            const uint32_t destination = (instructions[first + kLength - 1u].raw >> 6) & 31u;
++            if (destination == 0u || vector == 0u) // VF0 is a constant
++            {
++                return {};
++            }
++            return fmt::format("ps2x_vu0::transform(ctx, &ctx->vu0_vf[{}], ctx->vu0_vf[{}], ctx->vu0_vf[{}], ctx->vu0_vf[{}], ctx->vu0_vf[{}], ctx->vu0_vf[{}]);",
++                               destination, rows[0], rows[1], rows[2], rows[3], vector);
++        }
      }
  
      FunctionEmitter::FunctionEmitter(CodeGenerator &codeGenerator)
-@@ -171,7 +219,17 @@ namespace ps2recomp
+@@ -171,7 +253,17 @@ namespace ps2recomp
                      }
                      else
                      {
@@ -177,8 +259,35 @@ index 0bd6524..b9a80c6 100644
                      }
  
                      if (hasDecodedDelaySlot)
+@@ -204,6 +296,26 @@ namespace ps2recomp
+                         continue;
+                     }
+ 
++                    if (cg.m_fuseVu0Transform && cg.m_lean.pcStores && !gifDmaKickPlan.valid)
++                    {
++                        if (const std::string fused = vu0Transform(instructions, i, internalTargets); !fused.empty())
++                        {
++                            for (size_t k = 0; k < 4u; ++k)
++                            {
++                                const Instruction &part = instructions[i + k];
++                                if (k != 0u && cg.m_emitInstructionComments)
++                                {
++                                    ss << "    // 0x" << std::hex << part.address << ": 0x" << part.raw << std::dec
++                                       << "  " << R5900Decoder::disassembleInstruction(part) << "\n";
++                                }
++                                updateConstantRegisters(part, constantRegisters);
++                            }
++                            ss << "    " << fused << "\n";
++                            i += 3u;
++                            continue;
++                        }
++                    }
++
+                     const MemoryAccessHint memoryHint = resolveMemoryAccessHint(inst, constantRegisters);
+                     const std::string code = cg.translateInstruction(inst, memoryHint);
+                     // lean_codegen: publish the pc only before code that can reach the runtime
 diff --git a/ps2xRecomp/src/lib/ps2_recompiler.cpp b/ps2xRecomp/src/lib/ps2_recompiler.cpp
-index 8df120c..a7eeed4 100644
+index 8df120c..b345826 100644
 --- a/ps2xRecomp/src/lib/ps2_recompiler.cpp
 +++ b/ps2xRecomp/src/lib/ps2_recompiler.cpp
 @@ -1032,6 +1032,23 @@ namespace ps2recomp
@@ -205,7 +314,15 @@ index 8df120c..a7eeed4 100644
              m_symbols = m_elfParser->extractSymbols();
              m_sections = m_elfParser->getSections();
              m_relocations = m_elfParser->getRelocations();
-@@ -2346,7 +2363,13 @@ namespace ps2recomp
+@@ -1119,6 +1136,7 @@ namespace ps2recomp
+             m_codeGenerator->setReporter(&m_reporter);
+             m_codeGenerator->setResumeIntoOwner(m_config.resumeIntoOwner);
+             m_codeGenerator->setLeanOptions(m_config.effectiveLeanOptions());
++            m_codeGenerator->setCallOptions(m_config.directCalls, m_config.fuseVu0Transform);
+             std::unordered_map<uint32_t, std::string> relocationCallNames;
+             relocationCallNames.reserve(m_relocations.size());
+             for (const auto &reloc : m_relocations)
+@@ -2346,7 +2364,13 @@ namespace ps2recomp
          uint32_t start = function.start;
          uint32_t end = function.end;
  
@@ -220,3 +337,25 @@ index 8df120c..a7eeed4 100644
          {
              try
              {
+@@ -2589,6 +2613,21 @@ namespace ps2recomp
+             }
+             pos = code.find(kCallArgs, pos + kCallArgs.size());
+         }
++        // direct_calls: callGuest(rdram, ctx, <name>, ...
++        static constexpr std::string_view kNamedCall = "callGuest(rdram, ctx, ";
++        for (pos = code.find(kNamedCall); pos != std::string::npos; pos = code.find(kNamedCall, pos))
++        {
++            pos += kNamedCall.size();
++            size_t end = pos;
++            while (end < code.size() && isIdentChar(code[end]))
++            {
++                ++end;
++            }
++            if (std::string name = code.substr(pos, end - pos); names.count(name) != 0)
++            {
++                found.insert(std::move(name));
++            }
++        }
+         return std::vector<std::string>(found.begin(), found.end());
+     }
+ 

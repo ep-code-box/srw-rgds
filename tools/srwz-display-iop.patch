@@ -1,7 +1,7 @@
 diff -urN a/include/ps2x/iop/iop_host.h b/include/ps2x/iop/iop_host.h
 --- a/include/ps2x/iop/iop_host.h	2026-12-13 05:29:32
-+++ b/include/ps2x/iop/iop_host.h	2026-12-27 19:05:47
-@@ -150,6 +150,24 @@
++++ b/include/ps2x/iop/iop_host.h	2026-12-31 01:24:42
+@@ -150,6 +150,27 @@
              return false;
          }
  
@@ -22,6 +22,9 @@ diff -urN a/include/ps2x/iop/iop_host.h b/include/ps2x/iop/iop_host.h
 +            (void)size;
 +            return false;
 +        }
++
++        // A module fetched the same block of game memory twice with nothing new in it: a stream that ran dry.
++        virtual void noteRepeatedBlock() {}
 +
          virtual void log(LogLevel level, std::string_view message) = 0;
      };
@@ -710,7 +713,7 @@ diff -urN a/src/emulator/core/iop_cpu.h b/src/emulator/core/iop_cpu.h
  
 diff -urN a/src/emulator/core/iop_kernel.cpp b/src/emulator/core/iop_kernel.cpp
 --- a/src/emulator/core/iop_kernel.cpp	2026-12-13 05:29:32
-+++ b/src/emulator/core/iop_kernel.cpp	2026-12-30 11:53:58
++++ b/src/emulator/core/iop_kernel.cpp	2027-01-01 04:41:38
 @@ -5,6 +5,7 @@
  
  #include <algorithm>
@@ -719,15 +722,25 @@ diff -urN a/src/emulator/core/iop_kernel.cpp b/src/emulator/core/iop_kernel.cpp
  
  namespace ps2x::iop::detail
  {
-@@ -27,6 +28,7 @@
+@@ -26,7 +27,9 @@
+ 
      void IopKernel::reset()
      {
++        const Touch touch(m_summaryStale);
          m_threads.clear();
 +        m_threadOrderStale = true;
          m_semaphores.clear();
          m_eventFlags.clear();
          m_nextThreadId = 1;
-@@ -63,6 +65,7 @@
+@@ -37,6 +40,7 @@
+ 
+     bool IopKernel::dispatchThreadImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
+     {
++        const Touch touch(m_summaryStale);
+         const auto setV0 = [&](int32_t value)
+         {
+             cpu.gpr[2] = static_cast<uint32_t>(value);
+@@ -63,6 +67,7 @@
              }
              const int id = thread.id;
              m_threads.emplace(id, std::move(thread));
@@ -735,7 +748,7 @@ diff -urN a/src/emulator/core/iop_kernel.cpp b/src/emulator/core/iop_kernel.cpp
              setV0(id);
              return true;
          }
-@@ -78,6 +81,7 @@
+@@ -78,6 +83,7 @@
              if (it->second.stackBase != 0u)
                  (void)m_memory.freeAllocation(it->second.stackBase);
              m_threads.erase(it);
@@ -743,7 +756,7 @@ diff -urN a/src/emulator/core/iop_kernel.cpp b/src/emulator/core/iop_kernel.cpp
              setV0(0);
              return true;
          }
-@@ -98,6 +102,18 @@
+@@ -98,6 +104,18 @@
              thread.cpu.gpr[5] = ordinal == 7 ? cpu.gpr[6] : 0u;
              thread.cpu.gpr[28] = cpu.gpr[28];
              thread.cpu.gpr[29] = alignUp(thread.stackBase + thread.stackSize, 16u) - 16u;
@@ -762,7 +775,7 @@ diff -urN a/src/emulator/core/iop_kernel.cpp b/src/emulator/core/iop_kernel.cpp
              thread.cpu.gpr[31] = kThreadReturnSentinel;
              thread.state = IopThreadState::Ready;
              setV0(0);
-@@ -123,6 +139,13 @@
+@@ -123,6 +141,13 @@
                  setV0(-1);
                  return true;
              }
@@ -776,72 +789,194 @@ diff -urN a/src/emulator/core/iop_kernel.cpp b/src/emulator/core/iop_kernel.cpp
              it->second.state = IopThreadState::Dormant;
              setV0(0);
              return true;
-@@ -767,15 +790,15 @@
+@@ -407,6 +432,7 @@
+ 
+     bool IopKernel::dispatchSemaphoreImport(uint16_t ordinal, IopCpuState &cpu)
+     {
++        const Touch touch(m_summaryStale);
+         const auto setV0 = [&](int32_t value)
+         {
+             cpu.gpr[2] = static_cast<uint32_t>(value);
+@@ -525,6 +551,7 @@
+ 
+     void IopKernel::wakeOneSemaphore(int id)
+     {
++        const Touch touch(m_summaryStale);
+         IopThread *best = nullptr;
+         for (auto &[threadId, thread] : m_threads)
+         {
+@@ -552,6 +579,7 @@
+ 
+     void IopKernel::wakeEventWaiters(EventFlag &event)
+     {
++        const Touch touch(m_summaryStale);
+         for (auto &[threadId, thread] : m_threads)
+         {
+             if (thread.state != IopThreadState::EventFlag || thread.waitId != event.id)
+@@ -588,6 +616,7 @@
+ 
+     bool IopKernel::setInternalEventFlag(int id, uint32_t bits)
+     {
++        const Touch touch(m_summaryStale);
+         const auto event = m_eventFlags.find(id);
+         if (event == m_eventFlags.end())
+             return false;
+@@ -598,6 +627,7 @@
+ 
+     bool IopKernel::dispatchEventImport(uint16_t ordinal, IopCpuState &cpu)
+     {
++        const Touch touch(m_summaryStale);
+         const auto setV0 = [&](int32_t value)
+         {
+             cpu.gpr[2] = static_cast<uint32_t>(value);
+@@ -745,6 +775,7 @@
+ 
+     void IopKernel::sleepCurrent(IopCpuState &cpu)
+     {
++        const Touch touch(m_summaryStale);
+         if (m_currentThread == nullptr)
+             return;
+         m_currentThread->state = IopThreadState::Sleep;
+@@ -753,6 +784,7 @@
+ 
+     void IopKernel::delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu)
+     {
++        const Touch touch(m_summaryStale);
+         if (m_currentThread == nullptr)
+             return;
+         m_currentThread->wakeCycle = wakeCycle;
+@@ -767,21 +799,15 @@
  
      IopThread *IopKernel::beginNextReadyBefore(uint64_t currentCycle, uint32_t priority)
      {
 -        for (auto &[id, thread] : m_threads)
-+        // One walk of the thread map instead of two (wake, then pick): this runs at every IOP slice and the
-+        // map walk was about 9% of the game thread on the RG DS profile. The pick does not depend on the order
-+        // threads are woken in, so waking each one just before it is considered picks the same thread.
-+        IopThread *next = nullptr;
-+        for (IopThread *threadPtr : threadOrder())
++        // The pick does not depend on the order threads are woken in.
++        if (m_summaryStale || currentCycle >= m_summary.wake || (m_summary.best && m_summary.best->state != IopThreadState::Ready))
          {
-+            IopThread &thread = *threadPtr;
-             if (thread.state == IopThreadState::Delay && thread.wakeCycle <= currentCycle)
-                 thread.state = IopThreadState::Ready;
--        }
+-            if (thread.state == IopThreadState::Delay && thread.wakeCycle <= currentCycle)
+-                thread.state = IopThreadState::Ready;
++            for (IopThread *thread : threadOrder())
++                if (thread->state == IopThreadState::Delay && thread->wakeCycle <= currentCycle)
++                    thread->state = IopThreadState::Ready;
++            m_summaryStale = true;
+         }
 -
 -        IopThread *next = nullptr;
 -        for (auto &[id, thread] : m_threads)
 -        {
-             if (thread.state != IopThreadState::Ready)
-                 continue;
-             if (next == nullptr || thread.priority < next->priority ||
-@@ -795,8 +818,9 @@
+-            if (thread.state != IopThreadState::Ready)
+-                continue;
+-            if (next == nullptr || thread.priority < next->priority ||
+-                (thread.priority == next->priority && thread.id < next->id))
+-                next = &thread;
+-        }
++        IopThread *next = summary().best;
+         if (next == nullptr || next->priority > priority)
+             return nullptr;
+ 
+@@ -792,39 +818,69 @@
+         return next;
+     }
+ 
++    const IopKernel::Summary &IopKernel::summary() const
++    {
++        if (!m_summaryStale)
++            return m_summary;
++        Summary s;
++        for (IopThread *thread : threadOrder())
++            switch (thread->state)
++            {
++            case IopThreadState::Ready:
++                s.runnable = true;
++                if (s.best == nullptr || thread->priority < s.best->priority ||
++                    (thread->priority == s.best->priority && thread->id < s.best->id))
++                    s.best = thread;
++                break;
++            case IopThreadState::Running:
++                s.runnable = true;
++                break;
++            case IopThreadState::Delay:
++                s.wake = std::min(s.wake, thread->wakeCycle);
++                break;
++            case IopThreadState::Dead:
++                s.dead = true;
++                break;
++            default:
++                break;
++            }
++        m_summary = s;
++        m_summaryStale = false;
++        return m_summary;
++    }
++
      uint64_t IopKernel::nextWakeCycle(uint64_t fallback) const
      {
-         uint64_t nextWake = fallback;
+-        uint64_t nextWake = fallback;
 -        for (const auto &[id, thread] : m_threads)
-+        for (const IopThread *threadPtr : threadOrder())
-         {
-+            const IopThread &thread = *threadPtr;
-             if (thread.state == IopThreadState::Delay)
-                 nextWake = std::min(nextWake, thread.wakeCycle);
-         }
-@@ -805,8 +829,9 @@
+-        {
+-            if (thread.state == IopThreadState::Delay)
+-                nextWake = std::min(nextWake, thread.wakeCycle);
+-        }
+-        return nextWake;
++        return std::min(fallback, summary().wake);
+     }
  
      bool IopKernel::hasRunnableThread() const noexcept
      {
 -        for (const auto &[id, thread] : m_threads)
-+        for (const IopThread *threadPtr : threadOrder())
-         {
-+            const IopThread &thread = *threadPtr;
-             if (thread.state == IopThreadState::Ready || thread.state == IopThreadState::Running)
-                 return true;
-         }
-@@ -825,6 +850,10 @@
+-        {
+-            if (thread.state == IopThreadState::Ready || thread.state == IopThreadState::Running)
+-                return true;
+-        }
+-        return false;
++        return summary().runnable;
+     }
+ 
+     void IopKernel::endTimeslice(IopThread &thread, uint32_t returnSentinel)
+     {
+         if (thread.cpu.pc == returnSentinel || thread.cpu.stopped)
++        {
+             thread.state = IopThreadState::Dormant;
++            m_summaryStale = true;
++        }
+         else if (thread.state == IopThreadState::Running)
++        {
+             thread.state = IopThreadState::Ready;
++            if (m_summary.best != &thread) // else as it was when picked
++                m_summaryStale = true;
++        }
+         m_currentThread = nullptr;
+         cleanupDeadThreads();
+     }
  
      void IopKernel::cleanupDeadThreads()
      {
 +        // After every slice, and nearly always for nothing.
-+        const auto &order = threadOrder();
-+        if (std::none_of(order.begin(), order.end(), [](const IopThread *thread) { return thread->state == IopThreadState::Dead; }))
++        if (!summary().dead)
 +            return;
          for (auto thread = m_threads.begin(); thread != m_threads.end();)
          {
              if (thread->second.state != IopThreadState::Dead)
-@@ -835,6 +864,7 @@
+@@ -835,11 +891,14 @@
              if (thread->second.stackBase != 0u)
                  (void)m_memory.freeAllocation(thread->second.stackBase);
              thread = m_threads.erase(thread);
 +            m_threadOrderStale = true;
          }
++        m_summaryStale = true;
      }
  
-@@ -865,6 +895,7 @@
+     void IopKernel::terminateThreadsInRange(uint32_t base, uint32_t size)
+     {
++        const Touch touch(m_summaryStale);
+         for (auto &[id, thread] : m_threads)
+         {
+             const uint32_t pc = IopMemory::physicalAddress(thread.cpu.pc);
+@@ -864,7 +923,9 @@
+ 
      void IopKernel::loadState(ps2x::StateReader &r)
      {
++        const Touch touch(m_summaryStale);
          r.podMap(m_threads);
 +        m_threadOrderStale = true;
          r.podMap(m_semaphores);
@@ -849,7 +984,7 @@ diff -urN a/src/emulator/core/iop_kernel.cpp b/src/emulator/core/iop_kernel.cpp
          m_nextThreadId = r.u32();
 diff -urN a/src/emulator/core/iop_kernel.h b/src/emulator/core/iop_kernel.h
 --- a/src/emulator/core/iop_kernel.h	2026-12-13 05:29:32
-+++ b/src/emulator/core/iop_kernel.h	2026-12-19 23:12:38
++++ b/src/emulator/core/iop_kernel.h	2027-01-01 04:41:38
 @@ -6,6 +6,7 @@
  #include <cstdint>
  #include <functional>
@@ -858,7 +993,7 @@ diff -urN a/src/emulator/core/iop_kernel.h b/src/emulator/core/iop_kernel.h
  #include <string>
  #include "ps2x/state_stream.h"
  
-@@ -126,6 +127,22 @@
+@@ -126,6 +127,39 @@
  
          IopMemory &m_memory;
          std::map<int, IopThread> m_threads;
@@ -878,6 +1013,23 @@ diff -urN a/src/emulator/core/iop_kernel.h b/src/emulator/core/iop_kernel.h
 +            }
 +            return m_threadOrder;
 +        }
++        // What the scheduler asks at every slice, kept from one walk of the threads to the next. Whatever
++        // may change a thread's state, priority or wake time has a Touch.
++        struct Summary
++        {
++            IopThread *best = nullptr; // Ready, lowest priority number, then id
++            uint64_t wake = UINT64_MAX;
++            bool runnable = false, dead = false;
++        };
++        mutable Summary m_summary;
++        mutable bool m_summaryStale = true;
++        struct Touch
++        {
++            bool &stale;
++            explicit Touch(bool &flag) : stale(flag) { stale = true; }
++            ~Touch() { stale = true; }
++        };
++        const Summary &summary() const;
          std::map<int, Semaphore> m_semaphores;
          std::map<int, EventFlag> m_eventFlags;
          uint32_t m_nextThreadId = 1;
@@ -1039,7 +1191,7 @@ diff -urN a/src/emulator/core/iop_memory.h b/src/emulator/core/iop_memory.h
          [[nodiscard]] static bool isSpu2Register(uint32_t phys) noexcept { return phys >= Spu2Base && phys < Spu2Base + Spu2::RegisterBytes; }
 diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
 --- a/src/emulator/core/iop_spu2.cpp	2026-12-13 05:29:32
-+++ b/src/emulator/core/iop_spu2.cpp	2026-12-27 08:53:39
++++ b/src/emulator/core/iop_spu2.cpp	2027-01-01 04:41:38
 @@ -1,5 +1,13 @@
 +#include "iop_spu2_gauss.h"
  #include "iop_spu2.h"
@@ -1313,7 +1465,7 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
          voice.envCounter = 0u;
          voice.envLevel = std::clamp(voice.envLevel + stepValue, 0, 0x7FFF);
  
-@@ -632,6 +823,13 @@
+@@ -632,9 +823,16 @@
          default:
              break;
          }
@@ -1326,7 +1478,20 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
 +        return left;
      }
  
-     void Spu2::stepVoice(uint32_t core, uint32_t index)
+-    void Spu2::stepVoice(uint32_t core, uint32_t index)
++    void Spu2::stepVoice(uint32_t core, uint32_t index, uint32_t pmon, uint32_t non)
+     {
+         Voice &voice = m_voices[core][index];
+         if (!voice.running)
+@@ -642,7 +840,7 @@
+         const uint32_t base = core * 0x400u;
+         const uint16_t pitchReg = reg(base + index * 0x10u + 4u);
+         uint32_t pitch = std::min<uint32_t>(pitchReg, 0x3FFFu);
+-        if (index > 0u && ((voiceBits(m_regs, base + kPmon) >> index) & 1u) != 0u)
++        if (index > 0u && ((pmon >> index) & 1u) != 0u)
+         {
+             // Pitch modulation: the previous voice's output (-0x8000..0x7FFF) scales the
+             // pitch by 0..2 (factor = OUTX + 0x8000, /0x8000); the product keeps 16 bits.
 @@ -651,6 +849,39 @@
              pitch = std::min<uint32_t>(static_cast<uint32_t>(modulated) & 0xFFFFu, 0x3FFFu);
          }
@@ -1386,7 +1551,8 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
 +        // for a NON voice, times the envelope.
 +        static const bool linear = std::getenv("SRWZ_SPU_LINEAR") != nullptr;
          int32_t sample;
-         if (((voiceBits(m_regs, base + kNon) >> index) & 1u) != 0u)
+-        if (((voiceBits(m_regs, base + kNon) >> index) & 1u) != 0u)
++        if (((non >> index) & 1u) != 0u)
              sample = static_cast<int16_t>(static_cast<uint16_t>(m_cores[core].noiseLevel));
 +        else if (!linear)
 +        {
@@ -1444,7 +1610,16 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
              state.admaFilled &= ~1u;
          else if (state.admaPos >= 512u)
          {
-@@ -987,7 +1242,7 @@
+@@ -982,12 +1237,15 @@
+             stepNoise(core);
+         if (m_runningVoices != 0u)
+             for (uint32_t core = 0u; core < CoreCount; ++core)
++            {
++                const uint32_t pmon = voiceBits(m_regs, core * 0x400u + kPmon), non = voiceBits(m_regs, core * 0x400u + kNon);
+                 for (uint32_t index = 0u; index < VoicesPerCore; ++index)
+-                    stepVoice(core, index);
++                    stepVoice(core, index, pmon, non);
++            }
          for (uint32_t core = 0u; core < CoreCount; ++core)
              if (autoDmaEnabled(core))
                  serviceAutoDma(core);
@@ -1453,7 +1628,7 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
              mixSample();
          for (uint32_t core = 0u; core < CoreCount; ++core)
          {
-@@ -1063,12 +1318,15 @@
+@@ -1063,12 +1321,15 @@
                                                 : 0u;
                      m_ram[(transfer.target + i) & kAddressMask] = value;
                  }
@@ -1469,7 +1644,7 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
              for (uint32_t i = 0u; i < halfwords; ++i)
              {
                  const uint32_t dst = transfer.iopAddress + i * 2u;
-@@ -1078,6 +1336,7 @@
+@@ -1078,6 +1339,7 @@
                  m_iopRam[dst] = static_cast<uint8_t>(value);
                  m_iopRam[dst + 1u] = static_cast<uint8_t>(value >> 8u);
              }
@@ -1477,7 +1652,7 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
              checkIrqRange(core, transfer.target, halfwords);
              m_cores[core].tsa = (transfer.target + halfwords) & kAddressMask;
          }
-@@ -1104,6 +1363,11 @@
+@@ -1104,6 +1366,11 @@
          if (!m_clock)
              return;
          const uint64_t now = *m_clock;
@@ -1489,7 +1664,7 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
          while (m_sampleCycle + CyclesPerSample <= now)
          {
              // Idle (no voice ever keyed on, no transfer, no AutoDMA input playing, no
-@@ -1123,6 +1387,223 @@
+@@ -1123,6 +1390,223 @@
          }
      }
  
@@ -1713,7 +1888,7 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
      uint64_t Spu2::nextEventCycle(uint64_t fallback) const noexcept
      {
          uint64_t next = fallback;
-@@ -1130,19 +1611,23 @@
+@@ -1130,19 +1614,23 @@
              if (transfer.active)
                  next = std::min(next, transferCompletionCycle(transfer));
          if (m_runningVoices != 0u)
@@ -1745,7 +1920,7 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
          w.beginSection("SPU2");
          w.podVector(m_ram);
          w.pod(m_regs);
-@@ -1172,5 +1657,6 @@
+@@ -1172,5 +1660,6 @@
          m_runningVoices = r.u32();
          r.endSection();
          m_reverbParamsDirty = {true, true};
@@ -1754,7 +1929,7 @@ diff -urN a/src/emulator/core/iop_spu2.cpp b/src/emulator/core/iop_spu2.cpp
  }
 diff -urN a/src/emulator/core/iop_spu2.h b/src/emulator/core/iop_spu2.h
 --- a/src/emulator/core/iop_spu2.h	2026-12-13 05:29:32
-+++ b/src/emulator/core/iop_spu2.h	2026-12-26 17:50:51
++++ b/src/emulator/core/iop_spu2.h	2027-01-01 04:41:38
 @@ -18,6 +18,7 @@
  #include <cstddef>
  #include <cstdint>
@@ -1806,9 +1981,12 @@ diff -urN a/src/emulator/core/iop_spu2.h b/src/emulator/core/iop_spu2.h
  
          // Snapshots.
          void saveState(ps2x::StateWriter &w) const;
-@@ -190,6 +207,7 @@
+@@ -188,8 +205,9 @@
+         void keyOn(uint32_t core, uint32_t index);
+         void keyOff(uint32_t core, uint32_t index);
          void stepSample();
-         void stepVoice(uint32_t core, uint32_t index);
+-        void stepVoice(uint32_t core, uint32_t index);
++        void stepVoice(uint32_t core, uint32_t index, uint32_t pmon, uint32_t non);
          void stepEnvelope(uint32_t core, uint32_t index, Voice &voice);
 +        uint32_t runEnvelope(uint32_t core, uint32_t index, Voice &voice, uint32_t samples);
          void fetchBlock(uint32_t core, uint32_t index, Voice &voice);
@@ -2122,7 +2300,7 @@ diff -urN a/src/emulator/core/iop_spu2_gauss.h b/src/emulator/core/iop_spu2_gaus
 +}
 diff -urN a/src/emulator/core/iop_spu2_reverb.cpp b/src/emulator/core/iop_spu2_reverb.cpp
 --- a/src/emulator/core/iop_spu2_reverb.cpp	2026-12-13 05:29:32
-+++ b/src/emulator/core/iop_spu2_reverb.cpp	2026-12-22 19:06:32
++++ b/src/emulator/core/iop_spu2_reverb.cpp	2027-01-01 04:41:38
 @@ -124,6 +124,19 @@
                            int32_t inL, int32_t inR, int32_t &outL, int32_t &outR) noexcept
      {
@@ -2156,22 +2334,35 @@ diff -urN a/src/emulator/core/iop_spu2_reverb.cpp b/src/emulator/core/iop_spu2_r
                  sumL += static_cast<int64_t>(h[k]) * state.inL[at];
                  sumR += static_cast<int64_t>(h[k]) * state.inR[at];
              }
-@@ -148,9 +162,10 @@
+@@ -148,12 +162,21 @@
          state.upR[state.ring] = static_cast<int16_t>(wetR);
          int64_t sumL = 0;
          int64_t sumR = 0;
 -        for (uint32_t k = 0u; k < Taps; ++k)
-+        for (uint32_t i = 0u; i < used.count; ++i)
-         {
+-        {
 -            const uint32_t at = (state.ring + Taps - k) % Taps;
-+            const uint32_t k = used.tap[i];
++        // Every other sample of the ring is a stuffed zero. The taps in use are the even ones and the
++        // centre: they meet the samples in turn.
++        static_assert(Taps == 39u);
++        constexpr uint32_t kCentre = Taps / 2u;
++        const auto add = [&](uint32_t k) {
 +            const uint32_t at = state.ring >= k ? state.ring - k : state.ring + Taps - k;
              sumL += static_cast<int64_t>(h[k]) * state.upL[at];
              sumR += static_cast<int64_t>(h[k]) * state.upR[at];
-         }
+-        }
++        };
++        if (state.phase != 0u)
++            add(kCentre);
++        else
++            for (uint32_t i = 0u; i < used.count; ++i)
++                if (used.tap[i] != kCentre)
++                    add(used.tap[i]);
+         outL = clamp16(sumL >> 14);
+         outR = clamp16(sumR >> 14);
+         state.phase ^= 1u;
 diff -urN a/src/emulator/imports/iop_cdvd.cpp b/src/emulator/imports/iop_cdvd.cpp
 --- a/src/emulator/imports/iop_cdvd.cpp	2026-12-13 05:29:32
-+++ b/src/emulator/imports/iop_cdvd.cpp	2026-12-27 16:25:58
++++ b/src/emulator/imports/iop_cdvd.cpp	2026-12-30 23:51:03
 @@ -34,6 +34,8 @@
          constexpr uint32_t kCdvdInitExit = 5u;
          constexpr uint32_t kCdvdCallbackRead = 1u;
@@ -2477,7 +2668,7 @@ diff -urN a/src/emulator/imports/iop_ioman.h b/src/emulator/imports/iop_ioman.h
  }
 diff -urN a/src/emulator/iop_emulator.cpp b/src/emulator/iop_emulator.cpp
 --- a/src/emulator/iop_emulator.cpp	2026-12-13 05:29:32
-+++ b/src/emulator/iop_emulator.cpp	2026-12-30 11:15:42
++++ b/src/emulator/iop_emulator.cpp	2027-01-01 00:55:06
 @@ -41,6 +41,7 @@
          constexpr uint32_t kCallStackSize = 0x2000u;
          constexpr uint32_t kCallStackCapacity = (kCallStackLimit - kCallStackBase) / kCallStackSize;
@@ -2682,8 +2873,24 @@ diff -urN a/src/emulator/iop_emulator.cpp b/src/emulator/iop_emulator.cpp
      void IopEmulator::setBatchedTiming(bool enabled) noexcept
 diff -urN a/src/emulator/services/iop_rpc.cpp b/src/emulator/services/iop_rpc.cpp
 --- a/src/emulator/services/iop_rpc.cpp	2026-12-13 05:29:32
-+++ b/src/emulator/services/iop_rpc.cpp	2026-12-27 19:48:50
-@@ -41,7 +41,8 @@
++++ b/src/emulator/services/iop_rpc.cpp	2026-12-31 01:24:42
+@@ -12,6 +12,7 @@
+ #include <cstring>
+ #include <limits>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ namespace ps2x::iop::detail
+@@ -24,6 +25,7 @@
+     void IopRpcBridge::reset()
+     {
+         m_servers.clear();
++        m_fetched.clear();
+         m_nextDmaId = 1u;
+         m_sifInitialized = false;
+     }
+@@ -41,7 +43,8 @@
              m_sifInitialized = true;
              setV0(0u);
              return true;
@@ -2693,7 +2900,7 @@ diff -urN a/src/emulator/services/iop_rpc.cpp b/src/emulator/services/iop_rpc.cp
          {
              constexpr uint32_t kDescriptorSize = 16u;
              constexpr uint32_t kMaxDescriptors = 32u;
-@@ -148,13 +149,65 @@
+@@ -148,13 +151,65 @@
          case 7:
          case 8:
          case 9:
@@ -2763,7 +2970,7 @@ diff -urN a/src/emulator/services/iop_rpc.cpp b/src/emulator/services/iop_rpc.cp
          case 12: // sceSifSendCmd
          case 13: // isceSifSendCmd
          {
-@@ -248,9 +301,18 @@
+@@ -248,9 +303,29 @@
              m_kernel.sleepCurrent(cpu);
              setV0(0);
              return true;
@@ -2775,7 +2982,18 @@ diff -urN a/src/emulator/services/iop_rpc.cpp b/src/emulator/services/iop_rpc.cp
 +            {
 +                std::vector<uint8_t> data(size);
 +                if (m_host.readGuest(cpu.gpr[5], data.data(), size))
++                {
 +                    (void)m_memory.writeRam(cpu.gpr[6], data.data(), size);
++                    // Sound is fetched in blocks of 1 KB and more; silence is the same every time.
++                    if (size >= 1024u && std::memcmp(data.data(), data.data() + 4u, size - 4u) != 0)
++                    {
++                        const size_t sum = std::hash<std::string_view>{}({reinterpret_cast<const char *>(data.data()), size});
++                        const auto [seen, first] = m_fetched.try_emplace(cpu.gpr[5], sum);
++                        if (!first && seen->second == sum)
++                            m_host.noteRepeatedBlock();
++                        seen->second = sum;
++                    }
++                }
 +            }
              setV0(0);
              return true;
@@ -2783,7 +3001,7 @@ diff -urN a/src/emulator/services/iop_rpc.cpp b/src/emulator/services/iop_rpc.cp
          case 24: // RemoveRpc
          {
              const uint32_t serverData = cpu.gpr[4];
-@@ -283,6 +345,26 @@
+@@ -283,6 +358,26 @@
          const auto serverIt = m_servers.find(request.sid);
          if (serverIt == m_servers.end() || serverIt->second.function == 0u)
              return result;
@@ -2812,7 +3030,7 @@ diff -urN a/src/emulator/services/iop_rpc.cpp b/src/emulator/services/iop_rpc.cp
          executor.runThreadsBeforeServer(serverIt->second.threadPriority);
 diff -urN a/src/emulator/services/iop_rpc.h b/src/emulator/services/iop_rpc.h
 --- a/src/emulator/services/iop_rpc.h	2026-12-13 05:29:32
-+++ b/src/emulator/services/iop_rpc.h	2026-12-27 19:31:53
++++ b/src/emulator/services/iop_rpc.h	2026-12-31 01:25:17
 @@ -66,6 +66,11 @@
          [[nodiscard]] size_t serverCount() const noexcept { return m_servers.size(); }
  
@@ -2825,3 +3043,11 @@ diff -urN a/src/emulator/services/iop_rpc.h b/src/emulator/services/iop_rpc.h
          struct RpcServer
          {
              uint32_t sid = 0;
+@@ -83,6 +88,7 @@
+         IopMemory &m_memory;
+         IopKernel &m_kernel;
+         std::unordered_map<uint32_t, RpcServer> m_servers;
++        std::unordered_map<uint32_t, size_t> m_fetched; // what each block of game memory held last (its hash)
+         uint32_t m_nextDmaId = 1u;
+         bool m_sifInitialized = false;
+     };

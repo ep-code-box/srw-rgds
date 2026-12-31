@@ -27,7 +27,7 @@ case "$flavor" in
         flags+=" -fprofile-instr-use=$profile -Wno-profile-instr-unprofiled -flto=thin"
         # Nothing else tells ninja that the profile changed, and objects of two profiles do not link.
         flags+=" -DSRWZ_PROFILE_ID=$(cksum < "$profile" | cut -d" " -f1)"
-        ldflags="-flto=thin -Wl,--thinlto-jobs=4"
+        ldflags="-flto=thin -Wl,--thinlto-jobs=${SRWZ_JOBS:-4}"
         ;;
     train) # instrumented, for tools/srwz-train.sh: writes the profile the pgo flavor uses
         ndk=${SRWZ_NDK:-$HOME/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin}

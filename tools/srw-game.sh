@@ -16,7 +16,7 @@ case "$flavor" in
         flags="-O2 -mcpu=cortex-a55 -fprofile-instr-generate"; ldflags="-fprofile-instr-generate -resource-dir=$rt/rt $rt/shim.o" ;;
     pgo) profile=$L/$game/$game.profdata; test -s "$profile"; build=$game/build-pgo
         flags+=" -fprofile-instr-use=$profile -Wno-profile-instr-unprofiled -flto=thin -DSRWZ_PROFILE_ID=$(cksum < "$profile" | cut -d" " -f1)"
-        ldflags="-flto=thin -Wl,--thinlto-jobs=4" ;;
+        ldflags="-flto=thin -Wl,--thinlto-jobs=${SRWZ_JOBS:-4}" ;;
     *) echo 'flavor: fast, train or pgo' >&2; exit 2 ;;
 esac
 cmake -G Ninja -S rgds-display-fast/src -B "$build" \
