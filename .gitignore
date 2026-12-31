@@ -1,7 +1,9 @@
-# Only our own scripts, patches and notes. Games, builds, generated code and other repositories stay out.
+# Our own scripts, patches and notes, and SRWZ-native (its own .gitignore keeps local/ out). Games, builds, generated code and other repositories stay out.
 /*
 !/.gitignore
 !/tools/
+!/SRWZ-native/
+!/.gitmodules
 !/*.md
 *.log
 *.iso

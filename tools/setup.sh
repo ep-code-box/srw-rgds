@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD game=${1:?game} iso=$(cd "$(dirname "${2:?disc image}")" && pwd)/$(basename "$2")
 case $game in alpha2) boot=SLPS_252.28 ;; alpha3) boot=SLPS_255.37 ;; impact) boot=SLPS_251.04 ;; ogs) boot=SLPS_257.33 ;; ogg) boot=SLPS_258.36 ;; *) sed -n 3p "$0"; exit 2 ;; esac
-[ -d SRWZ-native ] || git clone -q --recursive -b rgds https://github.com/ep-code-box/SRWZ-native-rgds SRWZ-native
+[ -d SRWZ-native/third_party/PS2Recomp/ps2xRecomp ] || git submodule update -q --init SRWZ-native/third_party/PS2Recomp
 if [ ! -d ARMSX2 ]; then # only its copies of libchdr, lzma and zstd are compiled here
     git clone -q --filter=blob:none --no-checkout https://github.com/ARMSX2/ARMSX2 ARMSX2
     git -C ARMSX2 sparse-checkout set 3rdparty/libchdr 3rdparty/lzma platforms/android/app/src/main/cpp/3rdparty/zstd

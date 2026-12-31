@@ -1,0 +1,34 @@
+# Changed instructions of SLPS_252.28 (Korean patch v1.5.3): address, new word. Read by tools/recompile_game.py.
+# Battle scenes get the later games' buttons: hold CIRCLE = twice as fast, CROSS = end the scene.
+# 0x6eb110 holds the buttons that are down (the main loop clears the other copies while a battle runs).
+#
+# The scene moves on at every second picture (0x2b2e80: count + 1, go on if odd). Now the count is
+# inverted and it goes on if even, which it always is while CIRCLE is down:
+#   lbu v0,count / lhu v1,buttons / srl v1,v1,5 / nor v0,v0,v1 / andi v1,v0,1 / bnez v1,skip / sb v0,count
+0x2b2f84 0x9663ffd0
+0x2b2f88 0x00031942
+0x2b2f8c 0x00431027
+0x2b2f90 0x30430001
+0x2b2f94 0x14600018
+0x2b2f98 0xa38283f4
+# 0x2bc9b0 ends the scene when the last attack is over, or at SELECT, a developers' key that the main
+# loop hides from it (0x12b244). It now looks at CROSS instead:  lhu v0,buttons / andi v0,v0,0x40
+0x2bcc00 0x96a20150
+0x2bcc04 0x30420040
+# The speech and the HP bars are not drawn while the picture is faded out. Nor in the last picture of a
+# scene now, or the speech cut off by CROSS would stay over the map:  or v0,v0,s1 (s1 = scene over)
+0x2b3010 0x00511025
+# The scene stands still until a speech is over, which is most of a battle and did not get faster. While
+# CIRCLE is down the question "is somebody speaking" (0x2dc300, asked only by the places that wait) ends
+# the speech as its last line does (both states 0) and says no:  lui at,0x6f / lhu v1,buttons /
+# andi v1,v1,0x20 / beqz v1,ask / move v0,zero / jr ra / sh zero,states / ask: lhu v0,states / jr ra / sltu v0,zero,v0
+0x2dc300 0x3c01006f
+0x2dc304 0x9423b110
+0x2dc308 0x30630020
+0x2dc30c 0x10600003
+0x2dc310 0x0000102d
+0x2dc314 0x03e00008
+0x2dc318 0xa7808460
+0x2dc31c 0x97828460
+0x2dc320 0x03e00008
+0x2dc324 0x0002102b

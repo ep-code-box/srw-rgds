@@ -1,0 +1,11 @@
+# Manual runtime bindings for SLPS_252.28 (Korean patch v1.5.3), read by tools/recompile_game.py.
+# The same functions as in bindings.txt and for the same reasons; tools/find_bindings.py found them.
+sceSifFreeSysMemory@0x00113128
+sceSifFreeIopHeap@0x001131a0
+sceSifLoadModuleBuffer@0x00113c98
+memalign@0x001c02e0
+# The older sceCdDiskReady (its own RPC to 0x8000059a); it waits for ever for the drive's server.
+sceCdDiskReady@0x0011d148
+# sceCdSearchFile of this SDK talks to the search server (0x80000597) itself; the analyzer knows the code
+# only as the later sceCdLayerSearchFile.
+sceCdSearchFile@0x0011c6a8

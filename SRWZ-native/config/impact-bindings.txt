@@ -1,0 +1,3 @@
+# Manual runtime bindings for SLPS_251.04 (Korean patch), read by tools/recompile_game.py.
+# None needed: this executable keeps its symbol table, so every SDK function is bound by its own name
+# (418 functions, tools/check_calls.py finds no call without a target).

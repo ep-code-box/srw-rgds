@@ -1,0 +1,9 @@
+# Manual runtime bindings for SLPS_257.33, read by tools/recompile_game.py; found by tools/find_bindings.py.
+sceSifFreeSysMemory@0x0011d808
+sceSifFreeIopHeap@0x0011d880
+sceSifLoadModuleBuffer@0x0011e378
+# The analyzer knows it as sceCdGetDiskType2 (its own RPC to 0x80000593, no server here): the same answer.
+sceCdGetDiskType@0x001275a0
+# sceDevctl: the game sends only CDIOC_INIT and CDIOC_MMODE to the drive and ignores the answer. Nothing to do
+# here, so it gets a handler that returns 0 (the guest copy waits on library semaphores the runtime owns).
+sceFsReset@0x0011d010

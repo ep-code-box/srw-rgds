@@ -1,0 +1,37 @@
+# SDK functions of SLPS_258.87 kept as the game's own (guest) code although the analyzer or
+# Ghidra binds them to a runtime handler (tools/make_config.py drops them from the stubs and
+# keeps them as named entry points). Use it when a runtime stub only covers part of a library
+# and the game's own copy can talk to the real IOP module instead. One "name@address" per
+# line, exactly as the binding source names it; say why next to each.
+
+# libsdr, the EE side of the sound remote: the runtime's sceSdRemote stub keeps only transfer
+# bookkeeping and drops the effects setup (SetEffectAttr, SetCoreAttr effects on, SetSwitch,
+# EVOL, MVOL); SRWZ loads sdrdrv on the IOP, so its own libsdr can send those RPCs to the real
+# driver (and the movie's BlockTrans PCM plays through the SPU2 model's AutoDMA). Needs PS2Recomp
+# srwz-sdremote (merged) and srwz-sndhang (RPC server priority; the 2-in-7 demo freeze); after a change
+# regenerate (make_config, ps2_recomp, build).
+sceSdRemoteInit@0x00127530
+sceSdTransToIOP@0x001275e0
+sceSdRemote@0x00127688
+# Internal to sceVu0RotMatrixX/Y/Z: takes the angle in vf6 and leaves sine and cosine in vf5, not a C function.
+# The runtime's version writes them to the address in a0. Only a game whose RotMatrixX/Y/Z are its own code calls it.
+_sceVu0ecossin
+# libm's functions on doubles: the argument comes in a0 (and a1) as 64 bits and the result goes back in v0,
+# software floating point. The runtime's handlers of these names read a float from f12, right only for the
+# names that end in f. A game that calls one got zero or a stale number (OGs: a unit's direction became infinite).
+acos
+asin
+atan
+atan2
+ceil
+cos
+exp
+fabs
+floor
+fmod
+log
+log10
+pow
+sin
+sqrt
+tan

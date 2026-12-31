@@ -1,0 +1,6 @@
+# Manual runtime bindings for SLPS_258.36, read by tools/recompile_game.py; found by tools/find_bindings.py.
+sceSifFreeSysMemory@0x0011a548
+sceSifFreeIopHeap@0x0011a5c0
+sceSifLoadModuleBuffer@0x0011b0b8
+# sceDevctl: as in ogs-bindings.txt (only CDIOC_INIT and CDIOC_MMODE, answers ignored): a handler that returns 0.
+sceFsReset@0x00119d50

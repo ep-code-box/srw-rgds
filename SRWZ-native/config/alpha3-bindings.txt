@@ -1,0 +1,7 @@
+# Manual runtime bindings for SLPS_255.37 (Korean patch v1.0.4), read by tools/recompile_game.py alpha3.
+# The same functions as in bindings.txt and for the same reasons, found by comparing 24 instructions.
+sceSifLoadModuleBuffer@0x00123678
+sceSifFreeIopHeap@0x00122b80
+sceSifFreeSysMemory@0x00122b08
+memalign@0x002dac30
+realloc_r@0x002dd6d8

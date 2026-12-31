@@ -1,0 +1,7 @@
+# Runtime settings of this game; the launcher sets them (srwz-kr/<runner>.conf), one NAME=value a line.
+# Long VIF1 chains are read beside the game: it keeps off them for longer than reading takes (SRWZ_LATE_CHAIN=2).
+SRWZ_LATE_CHAIN=1
+# Text is one small texture and one draw a letter: gather the letters.
+SRWZ_GLYPH_SHEET=1
+# One picture ahead of the GPU: with two the window misses its turn in heavy scenes (25500: 47-50 shown, with one 55).
+SRWZ_PICTURES_AHEAD=1

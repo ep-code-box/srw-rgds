@@ -1,0 +1,4 @@
+# Runtime settings of this game; the launcher sets them (srwz-kr/<runner>.conf), one NAME=value a line.
+# Behind a portrait (0x1cd610) the map is a grey of itself: each picture is read back whole (the call at 0x1cd798),
+# its green copied to red and blue (0x1cd4c0) and sent to block 0x2fc0 as a texture. The GPU makes it instead.
+PS2X_GREY_STORE=1cd7a0,2fc0

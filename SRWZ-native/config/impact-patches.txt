@@ -1,0 +1,54 @@
+# Changed instructions of SLPS_251.04 (Korean patch): address, new word. Read by tools/recompile_game.py.
+# Battle scenes get the later games' buttons: hold CIRCLE = twice as fast, CROSS = end the scene.
+# 0x25ffa8 holds the buttons that are down (both pads, padmMix). battle_main_draw (0x1d07f8) draws and then moves on.
+#
+# It has the animations go on at every second picture: banMngFrmInc(unit, 2). With 1 they do at every one, and no more is
+# drawn for it. The three calls go through 0x1cec38 (a debug menu's pad, which nothing in the game opens):
+#   lui at,0x26 / lhu v1,buttons / andi v1,v1,0x20 / beqz v1,go / nop / li a1,1 / go: j banMngFrmInc / nop
+0x1d0ab4 0x0c073b0e
+0x1d0afc 0x0c073b0e
+0x1d1150 0x0c073b0e
+0x1cec38 0x3c010026
+0x1cec3c 0x9423ffa8
+0x1cec40 0x30630020
+0x1cec44 0x10600002
+0x1cec48 0x00000000
+0x1cec4c 0x24050001
+0x1cec50 0x0806d9ac
+0x1cec54 0x00000000
+# "Is this part of the scene over" (banMngChkEnd) is yes while CROSS is down, unless the next part is being read
+# from the disc (0x2bd958), through 0x1d79a8 (the same debug menu's):
+#   lui at,0x26 / lhu v1,buttons / andi v1,v1,0x40 / beqz v1,ask / lui at,0x2c / lw v1,reading / beqz v1,yes / nop /
+#   ask: j banMngChkEnd / nop / yes: jr ra / li v0,1
+0x1d0b80 0x0c075e6a
+0x1d0bcc 0x0c075e6a
+0x1d11f0 0x0c075e6a
+0x1d79a8 0x3c010026
+0x1d79ac 0x9423ffa8
+0x1d79b0 0x30630040
+0x1d79b4 0x10600004
+0x1d79b8 0x3c01002c
+0x1d79bc 0x8c23d958
+0x1d79c0 0x10600003
+0x1d79c4 0x00000000
+0x1d79c8 0x0806db94
+0x1d79cc 0x00000000
+0x1d79d0 0x03e00008
+0x1d79d4 0x24020001
+# Then BtlEndCheck, which waits for the damage and the speech, says yes too, and the parts still to come (0x2c267c) are
+# this one only: the scene ends by its own way out. Through 0x1da678:
+#   lui at,0x26 / lhu v1,buttons / andi v1,v1,0x40 / beqz v1,ask / lui at,0x2c / lw v1,reading / bnez v1,ask / li v0,1 /
+#   jr ra / sw v0,parts / ask: j BtlEndCheck / nop
+0x1d1214 0x0c07699e
+0x1da678 0x3c010026
+0x1da67c 0x9423ffa8
+0x1da680 0x30630040
+0x1da684 0x10600006
+0x1da688 0x3c01002c
+0x1da68c 0x8c23d958
+0x1da690 0x14600003
+0x1da694 0x24020001
+0x1da698 0x03e00008
+0x1da69c 0xac22267c
+0x1da6a0 0x08077514
+0x1da6a4 0x00000000

@@ -6,7 +6,7 @@ PS2 슈퍼로봇대전(Z, 알파 2차·3차, OGs, OG 외전, 임팩트)을 Anber
 
 - `tools/` 빌드 스크립트와 런타임 패치
 - `SRW-PORTS.md` 게임별 상태와 고친 것, `SRWZ-RGDS.md`·`RGDS-*.md` 기기와 빌드 메모
-- 게임별 설정과 변환 도구: [SRWZ-native-rgds](https://github.com/ep-code-box/SRWZ-native-rgds)의 `rgds` 가지
+- `SRWZ-native/` 게임별 설정(`config/`)과 변환 도구(`tools/`). SloppyWyn의 저장소에 RG DS용 수정을 더한 것으로, 원래 이력도 함께 들어 있습니다. 따로 있던 `SRWZ-native-rgds` 저장소를 합쳤습니다.
 
 ## 아직 안 되는 것
 
