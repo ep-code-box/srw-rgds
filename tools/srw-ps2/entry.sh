@@ -5,7 +5,9 @@
 # try.1, try.2 (starts before the menu was seen), off (not to be used).
 cd "$(dirname "$0")/srwz-kr" || exit 1
 B=$PWD; mkdir -p logs
-exec 9> "${SRW_LOCK:-/tmp/srw-ps2.lock}"; flock -n 9 || exit 0
+# A number far from the others for the lock: BananaOS hands the top screen over as an open file (BANANA_DRM_LEASE_FD), often number 9. Without
+# it the menu finds no screen, and BananaOS starts the port again on the wrong one.
+exec 200> "${SRW_LOCK:-/tmp/srw-ps2.lock}"; flock -n 200 || exit 0
 say() { echo "$(date '+%F %T') $*" >> logs/entry.log; }
 [ "$(wc -c < logs/entry.log 2> /dev/null || echo 0)" -lt 100000 ] || mv -f logs/entry.log logs/entry-previous.log
 fits() { [ -e "engine/$1/complete" ] && [ -s "engine/$1/launch.sh" ] && [ -s "engine/$1/srw-engine" ] && [ "$(cat "engine/$1/abi" 2> /dev/null)" = "$(cat games/abi 2> /dev/null)" ]; }

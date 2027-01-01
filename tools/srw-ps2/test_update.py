@@ -130,6 +130,9 @@ fresh(); [put(n, GOOD) for n in (2, 3, 4)]; release("ps2-5", bundle(5)); open(E 
 fresh(); put(2); a = [go("72")[0] for _ in range(4)]; test("no screen with either: nothing is put aside", a == [72] * 4 and not has("engine/2/off"), a)
 fresh(); open(B + "/my-srw-ogs.conf", "w").write("PS2X_SLOW_CLOCK=1\n"); c, s, t = go("srw-ogs", "good"); l = open(B + "/logs/srw-ogs.log").read(); test("the player's own line wins over a default", "setting PS2X_SLOW_CLOCK=1" in l, l)
 fresh(); b_ = B + "/save-backups/srw-ogs"; os.makedirs(b_); [open(f"{b_}/2099010{i}-000000.tar.gz", "w").close() for i in range(1, 6)]; go("srw-ogs", "good"); f = [x for x in os.listdir(b_) if x.endswith(".tar.gz") and not x.startswith(("2099", "before"))]; test("a clock that went back: the new copy of the saves stays", len(f) == 1 and len(os.listdir(b_)) == 6, os.listdir(b_))
+for n in 8, 9, 10, 30:
+    fresh(); r, w_ = os.pipe(); os.dup2(w_, n, inheritable=True) if w_ != n else os.set_inheritable(n, True); open(E + "/1/launch.sh", "w").write(f"echo lease >&{n}; exit 10\n")
+    subprocess.run(["bash", P + "/SRW PS2.sh"], env=env, pass_fds=(n,), timeout=60); [os.close(x) for x in {n, w_}]; test(f"the screen handed over as number {n} arrives", os.read(r, 99) == b"lease\n"); os.close(r)
 # The power goes out at every step of an update: whatever is there, a whole set starts.
 import re
 g, lk = code.index("def get()"), code.index("    with lock:   # from here")
