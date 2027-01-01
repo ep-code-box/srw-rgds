@@ -1,3 +1,5 @@
 # Runtime settings of this game; the launcher sets them (srwz-kr/<runner>.conf), one NAME=value a line.
 # One picture ahead of the GPU: with two the window misses its turn where the GPU is behind (29350: 45 shown, with one 56).
 SRWZ_PICTURES_AHEAD=1
+# The game never reads the alpha of its frame: its blends then go through the GPU's own blender (explosions are sixty layers).
+SRWZ_TARGET_ALPHA=0

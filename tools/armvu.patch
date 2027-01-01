@@ -207,8 +207,8 @@ diff -urN a/tests/ctest/core/StubHost.cpp b/tests/ctest/core/StubHost.cpp
 +}
 diff -urN a/armvu/ArmVu.cpp b/armvu/ArmVu.cpp
 --- a/armvu/ArmVu.cpp	1970-01-01 09:00:00
-+++ b/armvu/ArmVu.cpp	2026-12-13 19:23:45
-@@ -0,0 +1,137 @@
++++ b/armvu/ArmVu.cpp	2026-12-22 16:29:00
+@@ -0,0 +1,191 @@
 +// SPDX-License-Identifier: GPL-3.0+
 +// armvu: ARMSX2's AArch64 microVU (VU1) behind a small C interface, for the SRW Z native port.
 +// The host owns timing and the GS; this library only runs VU1 micro programs and hands every
@@ -225,6 +225,7 @@ diff -urN a/armvu/ArmVu.cpp b/armvu/ArmVu.cpp
 +#include <cstdint>
 +#include <cstdio>
 +#include <cstdlib>
++#include <cstring>
 +#include <vector>
 +
 +extern void _vuXGKICKTransfermVU(bool flush);
@@ -263,7 +264,7 @@ diff -urN a/armvu/ArmVu.cpp b/armvu/ArmVu.cpp
 +
 +#define ARMVU_API extern "C" __attribute__((visibility("default")))
 +
-+ARMVU_API int armvu_version() { return 1; }
++ARMVU_API int armvu_version() { return 2; }
 +
 +// Sets up PCSX2's memory and the VU1 recompiler. flagHack: 1 = skip dead status-flag updates
 +// (PCSX2's default speed hack). Returns 0 on success.
@@ -345,6 +346,59 @@ diff -urN a/armvu/ArmVu.cpp b/armvu/ArmVu.cpp
 +	}
 +	for (int j = 0; j < 4; ++j)
 +		acc[j] = VU1.ACC.F[j];
++}
++
++struct ArmVuState
++{
++	float vf[32][4];
++	uint32_t vi[16];
++	float acc[4];
++	float q, p, i;
++	uint32_t r, pc, mac, clip, status;
++};
++
++// Whole architectural state between programs (snapshots, seeding from another VU1 core).
++ARMVU_API void armvu_set_state(const ArmVuState* in)
++{
++	for (int i = 1; i < 32; ++i)
++		for (int j = 0; j < 4; ++j)
++			std::memcpy(&VU1.VF[i].F[j], &in->vf[i][j], 4);
++	for (int i = 1; i < 16; ++i)
++		VU1.VI[i].UL = in->vi[i] & 0xFFFFu;
++	std::memcpy(&VU1.ACC, in->acc, 16);
++	std::memcpy(&VU1.VI[REG_Q].UL, &in->q, 4);
++	std::memcpy(&VU1.VI[REG_P].UL, &in->p, 4);
++	std::memcpy(&VU1.VI[REG_I].UL, &in->i, 4);
++	VU1.VI[REG_R].UL = (in->r & 0x7FFFFFu) | 0x3F800000u;
++	VU1.pending_q = VU1.VI[REG_Q].UL;
++	VU1.pending_p = VU1.VI[REG_P].UL;
++	VU1.VI[REG_TPC].UL = (in->pc >> 3) & 0x7FFu;
++	VU1.VI[REG_MAC_FLAG].UL = in->mac;
++	VU1.VI[REG_CLIP_FLAG].UL = in->clip;
++	for (int i = 0; i < 4; ++i)
++	{
++		VU1.micro_macflags[i] = in->mac;
++		VU1.micro_clipflags[i] = in->clip;
++		VU1.micro_statusflags[i] = 0;
++	}
++	VU0.VI[REG_VPU_STAT].UL &= ~0xFF00u;
++	CpuMicroVU1.SetStartPC(in->pc);
++}
++
++ARMVU_API void armvu_get_state(ArmVuState* out)
++{
++	std::memcpy(out->vf, &VU1.VF[0], sizeof(out->vf));
++	for (int i = 0; i < 16; ++i)
++		out->vi[i] = VU1.VI[i].UL & 0xFFFFu;
++	std::memcpy(out->acc, &VU1.ACC, 16);
++	std::memcpy(&out->q, &VU1.VI[REG_Q].UL, 4);
++	std::memcpy(&out->p, &VU1.VI[REG_P].UL, 4);
++	std::memcpy(&out->i, &VU1.VI[REG_I].UL, 4);
++	out->r = VU1.VI[REG_R].UL;
++	out->pc = (VU1.VI[REG_TPC].UL << 3) & 0x3FFFu;
++	out->mac = VU1.VI[REG_MAC_FLAG].UL;
++	out->clip = VU1.VI[REG_CLIP_FLAG].UL;
++	out->status = VU1.VI[REG_STATUS_FLAG].UL;
 +}
 diff -urN a/armvu/CMakeLists.txt b/armvu/CMakeLists.txt
 --- a/armvu/CMakeLists.txt	1970-01-01 09:00:00

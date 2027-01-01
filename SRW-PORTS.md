@@ -227,7 +227,7 @@ local/vujit/scenecost.py로 저장 장면을 모두 돌려 잰 것이다. 채움
 - **그림 일부만 고칠 때.** GPU가 아직 읽는 텍스처의 일부를 고치면 드라이버가 전체를 느린 메모리에서 복사한다(한 번에 약 2ms). 쉬고 있는 텍스처에 전체를 새로 올리는 것으로 바꿨다(`SRWZ_IDLE_TEX=0`이면 예전 방식). 임팩트의 느린 전투가 기기에서 균형 1608MHz로 12 -> 42fps(소리 끔).
 - **임팩트 전투 버튼**(`config/impact-patches.txt`): ○를 누르고 있으면 동작이 두 배로 가고, ×는 전투 장면을 끝낸다. 음성이 끝나기를 기다리는 시간은 ○로 줄지 않는다. PC에서 확인: 맞기 전에 ×로 끝내도 피해가 그대로 들어가고 다음 전투로 이어진다.
 - **32비트 프로그램의 그림을 64비트 드라이버로 넘기는 다리**(Vita 게임용)는 RG DS에서 그림이 나온다. 한 장에 그리기 1번 60fps, 200번 27fps, 1000번 6fps(클록을 고정하지 않고 잼). 같은 날 `banana-perf performance`로 다시 재니 200번 60fps, 1000번 15fps(작은 삼각형이면 1000번도 60fps)였다. 느린 까닭은 그리기 횟수가 아니라 칠하는 넓이다. 다리는 원래 명령을 묶어 보낸다.
-- 확인 안 된 것: 설치된 게임에서 메뉴 버튼을 손으로 누르기, 임팩트 ○·×를 기기에서 누르기, 외전 타이틀 음악.
+- 확인 안 된 것: 설치된 게임에서 메뉴 버튼을 손으로 누르기, 임팩트 ○·×를 기기에서 누르기. (외전 타이틀 음악은 2027-01-01 기기에서 109초 동안 되풀이 0회로 확인)
 
 ## 2026-12-31: Vita 게임 첫 부팅 (클라단 전국, 화면 없이)
 
@@ -357,7 +357,7 @@ local/vujit/scenecost.py로 저장 장면을 모두 돌려 잰 것이다. 채움
 - 가짜 게임 파일로 하는 시험: `python3 tools/vita/port/test_setup.py`(98가지, xdelta3와 7z 필요).
 - **Select+Start로 끝내기를 껐다**(사용자 요청, `play.sh`의 `DCRT_NO_QUIT_COMBO=1`, 카드에도 적용). 게임은 기기의 F+START나 아래 화면의 "종료"로 끝낸다.
 - **기기에서 업데이트**(`tools/vita/port/update.py`, 0.3부터): 메뉴를 켤 때마다 뒤에서 GitHub 릴리스 목록을 읽는다(기기에서 0.36초). 태그가 `vita-<숫자>`인 것만 본다(PS2판 릴리스가 같은 저장소에 올라온다). 새 버전이 있으면 고르는 화면에 X가 나오고, 다음에 켤 때 한 번 묻는다. SHA-256을 확인하고 `update/ready`에 모두 푼 뒤 복사해서 바꾸고 `VERSION`을 맨 나중에 쓴다. 그래서 도중에 꺼져도 다음에 켤 때 처음부터 다시 한다. 게임·세이브·install·설정은 릴리스에 들어 있어도 건드리지 않는다. 끄려면 `update/off`.
-- 릴리스를 낼 때: 태그 `vita-<버전>`, 파일 이름 `srw-vita-rgds.zip`, 설명의 `## 바뀐 것` 아래 여섯 줄까지가 기기에 보인다. 시험: `python3 tools/vita/port/test_update.py`(가짜 릴리스 서버, 34가지). 기기 화면에서는 아직 확인하지 않았다.
+- 릴리스를 낼 때: 태그 `vita-<버전>`, 파일 이름 `srw-vita-rgds.zip`, 설명의 `## 바뀐 것` 아래 여섯 줄까지가 기기에 보인다. 시험: `python3 tools/vita/port/test_update.py`(가짜 릴리스 서버, 34가지). 사용자가 기기에서 0.2 → 0.3 업데이트를 확인했다(2027-01-01). GitHub가 목록을 60초 동안 저장해 두므로 새 릴리스는 올리고 1~2분 뒤부터 보인다.
 - 컨티뉴와 목록 저장은 사용자가 시옥편으로 기기에서 확인했다(제1화 뒤 1번 칸).
 - 화면: 960×544를 640×480 창에 비율대로 그린다(640×362, 위아래 59픽셀씩 남음, `video.c`의 `draw_and_swap`).
 - **비타 테두리**: 위아래 남는 곳에 실제 PS Vita(구형 1000번대) 사진의 화면 위아래 부분을 깔고 게임 색을 입힌다. 모양·은색 몰딩·이음매·글자는 사진 그대로이고, 색·금속 펄·유광 판에 비친 빛은 빨강·파랑 실물 사진을 참고해 더한 것이다(시옥편 남보라, 연옥편 초록, 천옥편 빨강). `tools/vita/port/frames.py <사진> <폴더>`가 `<게임 ID>.rgb`를 만들고 `settings.c`가 읽는다. 설정 메뉴의 "비타 테두리"(`options.conf`의 `frame`)로 끄며 기본은 켜짐이다. 사진은 위키미디어 공용의 `PlayStation-Vita-1101-FL.png`(Evan-Amos, 공개 도메인) 원본을 받아 `vita/ref/`에 둔다. 띠에 PS VITA 상표가 보인다. 글자는 실물 비율(화면 폭의 18%)이면 게임 글자가 작아 보여서 60%로 줄이고 흐리게 했다(`NAME`). 기기에서 시옥편과 연옥편 화면을 확인했고(그 뒤 그림만 지금 것으로 바꿈), 시옥편은 절전 모드에서 켠 뒤 44초 평균 59.7fps였다. 끄고 켜기와 천옥편 화면은 아직 기기에서 보지 않았다.
@@ -424,3 +424,42 @@ local/vujit/scenecost.py로 저장 장면을 모두 돌려 잰 것이다. 채움
 설치 상태(md5 앞 8자): OGs dabc83ff, 외전 22291e32, 알파 2차 9fe8d75d, 알파 3차 25c10a31, 임팩트 9e94bbb1, Z be688bfb(이번에 바꾸지 않음). 알파 2차만 마지막 소스이고, 나머지는 `LocalPicture`가 들어가기 전 소스다.
 
 재는 도구(저장소 밖, `SRWZ-native/local/vujit/bench/`): `srw-bench.sh`를 기기 `roms/ports/`에, `d.sh`와 `play.sh`를 `/tmp/srwzt/`에 두고 `gs.sh <게임> <초> "<실행 파일>[,설정=값] …"`이 저장 장면마다 번갈아 잰다. `reg2.sh <게임> <새 빌드>`는 `vujit/runs/base/<게임>`의 직전 설치본과 화면·소리를 비교하고, `install.sh <게임>`이 올린 뒤 한 번 켜 본다. 끝나면 기기의 `srw-bench.sh`와 `/tmp/srwzt`를 지운다.
+
+## 2027-01-01 낮: 되읽기 없애기와 GS 백엔드 11건
+
+OGs가 플레이 중에 39~45fps로 떨어지던 원인은 GPU의 한계가 아니라 **되읽기**였다(`[perf]`의 `readback`). 한 렌더 타깃이 가진 페이지를 다른 타깃이 읽을 때 GPU, CPU, GPU로 왕복했다.
+
+- **페이지를 GPU 안에서 복사**(`borrowPage`, 끄기 `SRWZ_BORROW=0`). CT24로 읽고 CT32가 가진 경우도 된다.
+- **마지막 전체 화면 복사를 그리지 않고 원본을 보여 준다**(`copySource`, 끄기 `SRWZ_HOLD_COPIES=0`). 원본을 만드는 그리기가 아직 미뤄져 있으면 모두 그린 뒤에 보여 준다.
+- **로컬 메모리 안의 이동을 GPU에서**(`moveInGpu`, 끄기 `SRWZ_GPU_MOVE=0`): 임팩트 지형 창.
+- **알파 3차 `SRWZ_TARGET_ALPHA=0`**: 프레임의 알파를 읽지 않는 게임이라 폭발 층을 고정 섞기로 한다. 누가 알파를 읽으면 스스로 켜지고 로그에 남는다.
+- 그 밖에: 이웃 페이지를 한 번에 읽기, 24비트 타깃의 색 마스크, 늘 통과하는 알파 시험 없애기, 텍스처 기록 정리, 정점 범위 NEON.
+- **되읽기 로그**: `[gs:gpu] N pages from P read back from the target at page T ... for <부른 곳>`. 부른 곳과 타깃마다 두 줄씩 남으므로 플레이 한 번이면 원인이 다 나온다.
+- **셰이더 목록**: `python3 tools/srw-programs.py <새 목록> <기기에서 가져온 목록>...`이 옛 목록을 새 섞기 방식으로 옮기고 짝을 더한다. 기기의 캐시 한도는 64MB. 저장된 셰이더를 불러오는 데 400개에 2.5~2.9초.
+- 맥 비교(`reg2.sh`): 장면 이름 끝의 숫자가 시작 틱이다. 숫자가 없으면 한도 시간까지 돈다. Z의 장면은 `vujit/runs/keep/z_*.bin`, `vujit/runs/iv/s_42600.bin`, `s_43215.bin`(공격), `vujit/usersave/*.bin`이고, `keep/s_*.bin`은 알파 2차 것이다. `best-kr/smoke`의 것은 형식이 바뀌어 더는 불러오지 못한다.
+
+설치본(md5 앞 8자리): OGs 4069e622, 외전 c5994f01, 알파 3차 f13e8a76, 임팩트 6f40c386, Z af008855, 알파 2차 9fe8d75d(그대로). 직전 정상본은 `SRWZ-native/local/vujit/runs/base/`.
+
+남은 일: OGs 전투에서 그리기가 초당 9천 번을 넘으면 GS 스레드가 가득 차 50~57fps.
+
+## 엔진과 게임 파일로 나누기, 업데이트 (2027-01-01)
+
+기기에는 공통 엔진 하나(srwz-kr/engine/<번호>)와 게임 파일 여섯 개(srwz-kr/games/<실행 파일>.so)가 있다. 릴리스(태그 ps2-<번호>)에는 엔진만 들어간다. 게임 파일은 디스크의 코드를 변환한 것이라 올리지 않는다.
+
+만들기(SRWZ-native/local이 준비된 뒤):
+
+1. `tools/srw-engine.sh` → local/engine/srw-engine
+2. `tools/srw-game.sh <impact|alpha2|alpha3|ogs|ogg> split` → local/<게임>/srw-<게임>.so, Z는 `SRWZ_FLAVOR=pgo SRWZ_SPLIT=1 tools/srwz-display.sh` → local/rgds-display-pgo/srwz-display.so
+3. `tools/srw-split-check.py local/engine/srw-engine.full <게임 파일>`: 게임이 부르는 이름이 엔진에 다 있는지 본다.
+4. 묶음에 함께 들어가는 것: `tools/armvu/build.sh`가 만든 local/vujit/lib/libarmvu.so를 local/engine/에 복사한다. 화면 글을 그리는 vita/build/pick은 `tools/vita/port/build.sh`가 만든다. 셰이더 목록(local/engine/programs/<실행 파일>.txt, `tools/srw-programs.py`)은 없어도 된다.
+5. `tools/srw-ps2/pack.sh <번호>` → local/engine/sets/<번호>, local/engine/release/srw-ps2-rgds-abi<N>.zip. 게임에서 나온 것이나 개인 정보가 있으면 멈춘다.
+6. `tools/srw-ps2/install.sh <ssh 대상> <번호> [게임…]`: 기기에 넣는다. 진입 스크립트(Ports/SRW PS2.sh)가 마지막이다. 카드에 srwz-kr/games.txt(디스크 번호, CRC-32, 실행 파일, 제목)가 없으면 tools/srw-ps2/games.txt를 넣는다.
+
+학습 기록(.profdata)이 없어도 빌드된다. 느릴 뿐이다.
+
+알아 둘 것:
+
+- 게임과 엔진이 같이 쓰는 헤더(ps2_runtime.h, ps2_game_module.h 등)의 구조체가 바뀌면 `PS2X_GAME_ABI`를 올리고 게임 파일 여섯 개를 다시 만든다. 엔진만 고치면 엔진만 다시 만든다.
+- 엔진이 내보내는 이름은 cmake/engine_exports.txt에 적힌 것뿐이다(`tools/srw-exports.py`가 만든다). 많이 내보내면 컴파일러가 함수를 합치지 못해 느려진다.
+- 새 세트가 시작하지 못하면 진입 스크립트가 이전 세트로 돌아간다. 순서와 표시 파일은 tools/srw-ps2/entry.sh 첫머리에, 시험은 test_update.py에 있다.
+- 설정은 srwz-kr/my-<실행 파일>.conf(직접 쓴 것), games/<실행 파일>.conf(게임 코드의 주소가 든 것), 세트의 settings 순으로 본다. 먼저 나온 것이 이긴다.

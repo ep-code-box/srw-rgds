@@ -42,7 +42,9 @@ case "$flavor" in
     *) echo 'SRWZ_FLAVOR must be fast, pgo or train' >&2; exit 2;;
 esac
 stage=${SRWZ_STAGE:-local/rgds-display-$flavor}
-build=$stage/build
+build=$stage/build target=ps2EntryRunner made=ps2EntryRunner out=srwz-display split=OFF
+# SRWZ_SPLIT=1: the game's code alone, for the engine of tools/srw-engine.sh
+[[ -z ${SRWZ_SPLIT:-} ]] || { build=$stage/build-split target=srw_game made=srw_game.so out=srwz-display.so split=ON; }
 mkdir -p "$stage"
 tmp=$(mktemp -d "$stage/init.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -60,9 +62,11 @@ elif ! diff -qr "$tmp/runtime" "$stage/runtime" || ! diff -qr "$tmp/src" "$stage
 fi
 mkdir -p "$build/ps2xRuntime"
 if [[ $# == 0 ]]; then set -- "$kr/full"; fi
-python3 "$stage/runtime/srwz_aot.py" "$tmp/blocks" "$@"
-inc="$build/ps2xRuntime/srwz_blocks.inc"
-cmp -s "$tmp/blocks" "$inc" || mv "$tmp/blocks" "$inc"
+if [[ $split = OFF ]]; then
+    python3 "$stage/runtime/srwz_aot.py" "$tmp/blocks" "$@"
+    inc="$build/ps2xRuntime/srwz_blocks.inc"
+    cmp -s "$tmp/blocks" "$inc" || mv "$tmp/blocks" "$inc"
+fi
 cmake -G Ninja -S "$stage/src" -B "$build" \
  -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_SYSROOT="$sdk" \
  -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cc++" ${ar[@]+"${ar[@]}"} \
@@ -70,6 +74,7 @@ cmake -G Ninja -S "$stage/src" -B "$build" \
  -DCMAKE_C_FLAGS="-I$sdk/usr/include/libdrm" \
  -DCMAKE_CXX_FLAGS="-nostdinc++ -isystem $std -isystem $std/aarch64-buildroot-linux-gnu -mtune=cortex-a55" \
  -DCMAKE_EXE_LINKER_FLAGS="$ldflags --ld-path=$lld -B$gcc -L$gcc" \
+ -DCMAKE_SHARED_LINKER_FLAGS="$ldflags --ld-path=$lld -B$gcc -L$gcc" -DPS2X_SPLIT=$split \
  -DFETCHCONTENT_SOURCE_DIR_RAYLIB="$PWD/local/raylib" \
  -DPS2X_CHD_SOURCE_DIR="$PWD/../ARMSX2/3rdparty" \
  -DPS2X_ZSTD_SOURCE_DIR="$PWD/../ARMSX2/platforms/android/app/src/main/cpp/3rdparty/zstd/lib" \
@@ -93,6 +98,6 @@ for name, expected in entries.items():
     if missing: raise SystemExit(f'{name}: missing targets {list(map(hex,missing))}')
 print('Display verified 554 overlay entries in 186 overlays')
 PY
-ninja -C "$build" -j"${SRWZ_JOBS:-4}" ps2EntryRunner
-llvm-strip --strip-debug -o "$tmp/srwz-display" "$build/ps2xRuntime/ps2EntryRunner"
-mv "$tmp/srwz-display" "$stage/srwz-display"
+ninja -C "$build" -j"${SRWZ_JOBS:-4}" $target
+llvm-strip --strip-debug -o "$tmp/$out" "$build/ps2xRuntime/$made"
+mv "$tmp/$out" "$stage/$out"
