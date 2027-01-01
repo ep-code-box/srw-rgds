@@ -1,13 +1,47 @@
 #!/bin/sh
 # The Ports entry of all the installed Vita games: installs what was put into install/ (setup.py), asks which game to
 # play (pick), then plays it (play.sh). What they say is in menu.log and setup.log.
+# A newer release of all this is looked for behind it (update.py, update.log): asked about at the next start, or offered by pick
+# as soon as it is known. A file update/off turns that off.
+{   # read to the end before it begins: an update puts another menu.sh here
 cd "$(dirname "$0")" || exit 1
-B=$PWD; A=/tmp/srw-vita-pick; T=/tmp/srw-vita-text; rm -f "$A" "$T"
-screen() { LD_PRELOAD=/usr/lib/banana/banana-leaseshim.so SDL_VIDEODRIVER=kmsdrm ./pick "$@" >> menu.log 2>&1; }
+B=$PWD; A=/tmp/srw-vita-pick; T=/tmp/srw-vita-text; N=/tmp/srw-vita-new; rm -f "$A" "$T" "$N"
+L=menu.log
+screen() {   # also on a card that can no longer be written to
+  (true >> "$L") 2> /dev/null || L=/dev/null
+  LD_PRELOAD=/usr/lib/banana/banana-leaseshim.so SDL_VIDEODRIVER=kmsdrm ./pick "$@" >> "$L" 2>&1
+}
 games() { ls games/*/eboot.elf > /dev/null 2>&1; }
-: > menu.log
+newer() { [ -f VERSION ] && [ ! -e update/off ] && [ -s update/version ] && grep -qF "지금 $(cat VERSION) →" update/ask 2> /dev/null; }   # the answer given to this version
+finish() {   # does not come back if there is another menu to start
+  python3 update.py --finish >> update.log 2>&1; c=$?
+  echo "update: finish $c" >> menu.log
+  [ ! -d update/ready ] && exec sh "$B/menu.sh"
+  printf '업데이트를 마치지 못했습니다\n카드에 쓸 수 없습니다. 빈 공간을 확인하고 기기를 껐다 켜 주세요.\nsrw-vita/update.log에 이유가 있습니다.' > "$T"
+  screen --tell "$T"
+}
+update() {
+  newer || return
+  V=$(cat update/version)   # a check may put another one there meanwhile
+  screen --ask update/ask 업데이트; c=$?
+  [ $c = 1 ] && printf %s "$V" > update/later   # not asked again about this one; pick still offers it
+  [ $c = 0 ] || return
+  banana-perf performance
+  python3 update.py 2>> update.log | screen --show; c=$?
+  banana-perf ui; echo "update: exit $c" >> menu.log
+  [ -d update/ready ] || return
+  if [ $c = 3 ]; then mv update/ready update/old && rm -rf update/old; return; fi   # stopped at the last moment
+  finish
+}
+true > menu.log; true > update.log   # not ":", which ends the script where it cannot write
 mkdir -p install games
-rm -rf work   # of an install that was cut off
+rm -rf work update/new update/old update/part   # of an install or an update that was cut off
+[ -d update/ready ] && finish
+if newer; then
+  cp update/version "$N"
+  games && cmp -s update/version update/later || update   # without a game there is no list to offer it
+fi
+if [ -f VERSION ] && [ ! -e update/off ]; then nice -n 10 python3 update.py --check "$N" < /dev/null > /dev/null 2>> update.log & fi
 told=
 if [ -n "$(find install games/*/eboot.elf.old -type f ! -path 'install/done/*' ! -name '.*' ! -name 'README*' 2>/dev/null | head -n 1)" ]; then
   python3 setup.py --look "$T" > setup.log 2>&1; c=$?
@@ -44,7 +78,13 @@ $W
 END
   screen --tell "$T"; exit 0
 fi
-screen "$B" "$A"; c=$?
-echo "pick: exit $c" >> menu.log
+while :; do
+  newer || rm -f "$N"
+  screen "$B" "$A" "$N"; c=$?
+  echo "pick: exit $c" >> menu.log
+  [ $c = 3 ] || break
+  update
+done
 [ $c = 0 ] && read -r I < "$A" && [ -n "$I" ] || exit 0
 exec sh "$B/play.sh" "$I"
+}

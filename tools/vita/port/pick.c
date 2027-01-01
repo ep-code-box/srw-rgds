@@ -1,13 +1,15 @@
 /* The one Ports entry of the Vita games: asks which of the installed ones to play.
- *   pick <srw-vita folder> <file for the answer>   writes the game's ID; exit 0 chosen, 1 left, 2 nothing to choose or no picture
+ *   pick <srw-vita folder> <file for the answer> [file]   writes the game's ID; exit 0 chosen, 1 left, 2 nothing to choose or
+ *                             no picture, 3 update: offered once the file is there, with the new version's number (update.py)
  *   pick --cover <srw-vita folder> <png>           their picture for the shelf (media/box)
- *   pick --ask <text file>    its first line as the heading, the rest below; exit 0 for A, 1 for B
+ *   pick --ask <text file> [what A does]   its first line as the heading, the rest below; exit 0 for A, 1 for B
  *   pick --tell <text file>   the same with A only
  *   pick --show               what setup.py says on standard input: T heading, M what it is doing, P percent, K still there,
  *                             E it failed, D it is done (both wait for A; \\n is a new line). Select+Start leaves (exit 3).
  * A game is a folder of games/ with app and eboot.elf. Its name is the first line of its file "title", its logo
- * art/logo.png (install.py), its background the game's own. One game alone is chosen without asking.
- * PICK_TEST=<bmp>:<keys, l r a b> plays the keys, saves the last picture and answers (no pad needed). */
+ * art/logo.png (install.py), its background the game's own. One game alone is chosen without asking,
+ * unless there is an update to offer.
+ * PICK_TEST=<bmp>:<keys, l r a b u> plays the keys, saves the last picture and answers (no pad needed). */
 #include <poll.h>
 #include <SDL.h>
 #include <SDL_image.h>
@@ -127,7 +129,7 @@ static void open_pad(void)
         else close(fd);
     }
 }
-enum { LEFT = 1, RIGHT = 2, GO = 4, BACK = 8, STOP = 16 };
+enum { LEFT = 1, RIGHT = 2, GO = 4, BACK = 8, STOP = 16, UPDATE = 32 };
 static int held(void)
 {
     uint8_t k[KEY_MAX / 8 + 1] = {0};
@@ -139,6 +141,7 @@ static int held(void)
     if (DOWN(BTN_DPAD_RIGHT) || DOWN(BTN_DPAD_DOWN) || DOWN(BTN_TR)) r |= RIGHT;
     if (DOWN(BTN_EAST) || DOWN(BTN_START)) r |= GO;
     if (DOWN(BTN_SOUTH)) r |= BACK;
+    if (DOWN(BTN_NORTH)) r |= UPDATE;   /* X, as sdlmini.c has it */
     if (DOWN(BTN_SELECT) && DOWN(BTN_START)) r |= STOP;
     if (ioctl(pad, EVIOCGABS(ABS_X), &a) >= 0 && a.maximum > a.minimum) {
         const int mid = (a.minimum + a.maximum) / 2, far = (a.maximum - a.minimum) / 4;
@@ -224,8 +227,10 @@ static void unescape(char *to, size_t room, const char *from)
     }
     to[o] = 0;
 }
-static int page(char mode, const char *file)   /* a: ask, t: tell, s: show */
+static int page(char mode, const char *file, const char *yes)   /* a: ask, t: tell, s: show */
 {
+    char foot[100];
+    snprintf(foot, sizeof foot, "A %s      B 나중에", yes);
     static char head[300] = "", body[6000] = "", line[6100];
     size_t have = 0;
     int percent = -1, over = mode != 's', ended = 0, result = -1;
@@ -284,7 +289,7 @@ static int page(char mode, const char *file)   /* a: ask, t: tell, s: show */
                 snprintf(n, sizeof n, "%d%%", percent);
                 text(small, n, white, 394, 1);
             }
-            text(small, mode == 'a' ? "A 설치 시작      B 나중에" : over ? "A 확인" : "멈추려면 SELECT + START", grey, 440, 1);
+            text(small, mode == 'a' ? foot : over ? "A 확인" : "멈추려면 SELECT + START", grey, 440, 1);
             if (shot[0]) picture_out();
             SDL_RenderPresent(r);
         }
@@ -298,10 +303,10 @@ static int page(char mode, const char *file)   /* a: ask, t: tell, s: show */
 int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "--cover")) { base = argv[2]; find(); return cover(argv[3]); }
-    if (argc == 3 && !strcmp(argv[1], "--ask")) return page('a', argv[2]);
-    if (argc == 3 && !strcmp(argv[1], "--tell")) return page('t', argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--show")) return page('s', NULL);
-    if (argc != 3) return 2;
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--ask")) return page('a', argv[2], argc == 4 ? argv[3] : "설치 시작");
+    if (argc == 3 && !strcmp(argv[1], "--tell")) return page('t', argv[2], "");
+    if (argc == 2 && !strcmp(argv[1], "--show")) return page('s', NULL, "");
+    if (argc != 3 && argc != 4) return 2;
     base = argv[1];
     find();
     if (!n) { fprintf(stderr, "no game in %s/games\n", base); return 2; }
@@ -311,7 +316,7 @@ int main(int argc, char **argv)
     FILE *f = fopen(last, "r");
     if (f) { if (fgets(id, sizeof id, f)) id[strcspn(id, "\n")] = 0; fclose(f); }
     for (int i = 0; i < n; i++) if (!strcmp(g[i].id, id)) at = i;
-    int chosen = n == 1;
+    int chosen = n == 1 && (argc < 4 || access(argv[3], R_OK)), update = 0;   /* with an update to offer, one alone is shown too */
     if (!chosen) {
         if (!open_screen()) return 2;
         static const char *const back[] = {"app/sce_sys/pic0.png", NULL};
@@ -326,12 +331,24 @@ int main(int argc, char **argv)
         SDL_Texture *hint = words(r, small, "◀ ▶ 고르기      A 시작      B 나가기", grey, &hw, &hh);
         fprintf(stderr, "%d games\n", n);
         int was = held();   /* what the shelf's own press still holds down does not count */
-        Uint32 again = 0;
+        Uint32 again = 0, looked = 0;
+        int offered = argc < 4;
         for (float x = at; !chosen && !left;) {
             SDL_Event e;
             while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT) left = 1;
+            if (!offered && (!looked || SDL_TICKS_PASSED(SDL_GetTicks(), looked + 500))) {   /* the answer may come while this is on the screen */
+                char v[24] = "", l[160];
+                looked = SDL_GetTicks() | 1;
+                if ((f = fopen(argv[3], "r"))) { if (fgets(v, sizeof v, f)) v[strcspn(v, "\r\n")] = 0; fclose(f); }
+                if (v[0]) {
+                    offered = 2;
+                    snprintf(l, sizeof l, "◀ ▶ 고르기     A 시작     X 업데이트 %s     B 나가기", v);
+                    SDL_DestroyTexture(hint);
+                    hint = words(r, small, l, white, &hw, &hh);
+                }
+            }
             int now = 0, hit;
-            if (keys) { now = *keys == 'l' ? LEFT : *keys == 'r' ? RIGHT : *keys == 'a' ? GO : *keys == 'b' ? BACK : 0; hit = now; if (*keys) keys++; else if (SDL_fabsf(x - at) < 0.01f) left = 1; }
+            if (keys) { now = *keys == 'l' ? LEFT : *keys == 'r' ? RIGHT : *keys == 'a' ? GO : *keys == 'b' ? BACK : *keys == 'u' ? UPDATE : 0; hit = now; if (*keys) keys++; else if (SDL_fabsf(x - at) < 0.01f) left = 1; }
             else {
                 now = held(); hit = now & ~was;
                 const Uint32 t = SDL_GetTicks();
@@ -343,6 +360,7 @@ int main(int argc, char **argv)
             if (hit & RIGHT) at = at < n - 1 ? at + 1 : at;
             if (hit & GO) chosen = 1;
             else if (hit & BACK) left = 1;
+            else if (hit & UPDATE && offered == 2) left = update = 1;
             x += (at - x) * 0.25f;
             if (SDL_fabsf(x - at) < 0.004f) x = at;
             SDL_SetRenderDrawColor(r, 8, 10, 16, 255);
@@ -384,7 +402,7 @@ int main(int argc, char **argv)
         }
         close_screen();
     }
-    if (!chosen) return 1;
+    if (!chosen) return update ? 3 : 1;
     f = fopen(argv[2], "w");
     if (!f || fprintf(f, "%s\n", g[at].id) < 0 || fclose(f)) return 2;
     if ((f = fopen(last, "w"))) { fprintf(f, "%s\n", g[at].id); fclose(f); }

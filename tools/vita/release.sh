@@ -3,6 +3,8 @@
 # No game, licence or translation goes in: the player puts those into srw-vita/install (port/README.txt).
 # What is given away has nothing that decrypts: the player opens the game with Vita3K. "own" makes srw-vita-rgds-own.zip, which
 # has vitaunpack and takes packages; it holds keys and code without a licence (psvpfstools, libzrif): not to be given away.
+# Cards update themselves from the release (port/update.py): its tag is vita-<version>, the version numbers and dots only, the zip's
+# name stays as it is, and what stands under "## 바뀐 것" in its notes is shown to the player, six points at most.
 # Needs what tools/vita/build.sh needs; builds what is missing or older than its source.
 set -eu; cd "$(dirname "$0")/../.."; R=$PWD; T=$R/tools/vita; O=$R/vita/build; V=${1:?version}; W=$O/release; N=srw-vita-rgds
 case "${2:-}" in "") OWN=;; own) OWN=1; N=$N-own;; *) echo "the second word is own, or nothing"; exit 1;; esac
@@ -14,7 +16,7 @@ if newer "$O/rgds/xdec" "$T/unpack $T/port/xdec.c"; then sh "$T/unpack/build.sh"
 rm -rf "$W/srw-vita" "$W/SRW Vita.sh" "$W/$N.zip"; mkdir -p "$W/srw-vita/install" "$W/srw-vita/lib32" "$W/srw-vita/licenses"; S=$W/srw-vita
 cp "$O/dcrt/dcrt" "$O/dcrt/libsdlmini.so" "$O/dcgl-server" "$O/libdcglshim.so" "$O/pick" "$O/rgds/xdec" "$S/"; [ -z "$OWN" ] || cp "$O/rgds/vitaunpack" "$S/"
 python3 "$T/port/frames.py" "$R/vita/ref/PlayStation-Vita-1101-FL.png" "$S/frames"
-cp "$T/port/play.sh" "$T/port/menu.sh" "$T/port/setup.py" "$T/port/vita3k.py" "$T/port/selfelf.py" "$T/server.sh" "$S/"; sed "s/root@[0-9.]*:/root@rgds:/" "$T/install.py" > "$S/install.py"   # its functions; setup.py uses them
+cp "$T/port/play.sh" "$T/port/menu.sh" "$T/port/setup.py" "$T/port/update.py" "$T/port/vita3k.py" "$T/port/selfelf.py" "$T/server.sh" "$S/"; sed "s/root@[0-9.]*:/root@rgds:/" "$T/install.py" > "$S/install.py"   # its functions; setup.py uses them
 for f in "$R"/vita/lib32/*.so*; do cp -L "$f" "$S/lib32/"; done
 printf '#!/bin/sh\nexec "$(dirname "$0")/srw-vita/menu.sh"\n' > "$W/SRW Vita.sh"   # as install.py writes it
 printf '%s\n' "$V" > "$S/VERSION"
