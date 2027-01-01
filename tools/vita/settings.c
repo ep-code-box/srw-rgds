@@ -17,16 +17,17 @@
 #include <time.h>
 #include <unistd.h>
 #include "osk.h"
+#include "zoom.h"
 
-enum { FPS, CLOCK, SHOT, FILM, REPORT, ROWS, SAVED = SHOT };   /* the first two are kept in the file */
-static const struct { const char *key, *label; } k_row[ROWS] = {{"fps", "FPS 표시"}, {"clock", "성능"}, {NULL, "스크린샷"}, {NULL, "동영상 녹화"}, {NULL, "깨진 화면 기록"}};
+enum { FPS, CLOCK, FRAME, SHARP, SHOT, FILM, REPORT, ROWS, SAVED = SHOT };   /* the first four are kept in the file */
+static const struct { const char *key, *label; } k_row[ROWS] = {{"fps", "FPS 표시"}, {"clock", "성능"}, {"frame", "비타 테두리"}, {"sharp", "확대 선명하게"}, {NULL, "스크린샷"}, {NULL, "동영상 녹화"}, {NULL, "깨진 화면 기록"}};
 static const char *const k_clock[3] = {"최고", "균형", "절전"}, *const k_profile[3] = {"performance", "balanced", "powersave"};
 enum { L3 = 0x0002, UP = 0x0010, RIGHT = 0x0020, DOWN = 0x0040, LEFT = 0x0080, CIRCLE = 0x2000, CROSS = 0x4000 };   /* the Vita's buttons */
-enum { SIZE = 17, ROW_H = 44, TOP = 54, BOX_W = 420, BOX_H = TOP + ROW_H * ROWS + 44, FPS_W = 60, FPS_H = 18, REC_W = 64 };
+enum { SIZE = 17, ROW_H = 44, TOP = 54, BOX_W = 420, BOX_H = TOP + ROW_H * ROWS + 44, FPS_W = 60, FPS_H = 18, REC_W = 64, BAR_W = 640, BAR_H = 59 };
 enum { PANEL = 0x15171C, LINE = 0x2A2E37, WHITE = 0xF4F5F7, GREY = 0x9AA1AE, GOLD = 0xF5B83D, DARK = 0x1A1408 };
 
 static const char *g_file;
-static int g_value[SAVED] = {0, 2}, g_at, g_open, g_capture, g_dirty = 1;
+static int g_value[SAVED] = {0, 2, 1, 1}, g_at, g_open, g_capture, g_dirty = 1;
 static int g_dev[8], g_devs, g_code;
 static int g_shot, g_film;   /* asked for; wanted, and going since g_film_at */
 static struct timespec g_film_at;
@@ -166,6 +167,12 @@ int settings_input(uint32_t buttons)
     return g_capture;
 }
 
+/* For zoom.c, after settings_input. */
+int settings_zoom(void)
+{
+    return !start() ? 0 : ZOOM_MAY | (g_value[SHARP] ? ZOOM_FINE : 0) | (g_open || g_shot || g_film ? ZOOM_ALL : 0) | (g_capture ? ZOOM_HELD : 0);
+}
+
 /* Once for each shown picture, tex: asks the bridge's server for what the menu wants, capture.c's modes. What to say, or NULL. */
 const char *settings_capture(uint32_t (*capture)(uint32_t tex, uint32_t mode), uint32_t tex)
 {
@@ -227,7 +234,7 @@ static void draw_menu(uint8_t *px)
         const int top = TOP + ROW_H * i, mid = top + ROW_H / 2, base = mid + 6, right = BOX_W - 26;
         if (i == g_at) ui_box(px, BOX_W, 12, top + 2, BOX_W - 24, ROW_H - 4, 10, LINE, 255);
         ui_text(px, BOX_W, BOX_H, 26, base, SIZE, k_row[i].label, i == g_at ? WHITE : 0xC9CDD6);
-        if (i == FPS) {   /* a switch */
+        if (i == FPS || i == FRAME || i == SHARP) {   /* a switch */
             const int on = g_value[i];
             ui_box(px, BOX_W, right - 42, mid - 12, 42, 24, 12, on ? GOLD : 0x4A505C, 255);
             ui_box(px, BOX_W, on ? right - 21 : right - 39, mid - 9, 18, 18, 9, on ? 0xFFFFFF : 0xD5D8DE, 255);
@@ -246,6 +253,7 @@ static void draw_menu(uint8_t *px)
             ui_text(px, BOX_W, BOX_H, right - w + 12, mid + 5, 14, v, i == g_at ? DARK : 0xD5D8DE);
         }
     }
+    ui_text(px, BOX_W, BOX_H, 26, BOX_H - 17, 12, "L2 확대 · R2+왼쪽 스틱 이동", GREY);
     static const char *const hint[2][2] = {{"A", "바꾸기"}, {"B", "닫기"}};
     int x = BOX_W - 26;
     for (int k = 1; k >= 0; k--) {
@@ -258,13 +266,42 @@ static void draw_menu(uint8_t *px)
     }
 }
 
-/* What to lay over the panel, once for each shown picture and each part: 0 the counter (counts the picture), 1 the menu.
+/* Above and below the picture, instead of black: the Vita's own front (port/frames.py), DCRT_FRAME's file. Only on the panel it was drawn for. */
+static const uint8_t *frame(int lower, int sw, int sh)
+{
+    static uint8_t (*bar)[BAR_W * BAR_H * 4];
+    static int looked;
+    if (!looked) {
+        looked = 1;
+        const char *path = getenv("DCRT_FRAME");
+        FILE *f = path && *path ? fopen(path, "rb") : NULL;
+        if (f && (bar = malloc(2 * sizeof *bar)))
+            for (size_t i = 0; i < 2 * sizeof *bar; i += 4) {
+                uint8_t *q = (uint8_t *)bar + i;
+                q[3] = 255;
+                if (fread(q, 1, 3, f) != 3) { fprintf(stderr, "[settings] %s is too short\n", path); free(bar); bar = NULL; break; }
+            }
+        if (f) fclose(f);
+    }
+    return bar && g_value[FRAME] && sw == BAR_W && sh == 480 ? bar[lower] : NULL;
+}
+
+/* What to lay over the panel, once for each shown picture and each part: 0 the counter (counts the picture), 1 the menu,
+ * 2 a film's time, 4 and 5 the frame above and below.
  * RGBA, its place from the top left corner of a panel of sw x sh; NULL when there is nothing. */
 const uint8_t *settings_picture(int part, int sw, int sh, int *x, int *y, int *w, int *h, int *dirty)
 {
     static uint8_t counter[FPS_W * FPS_H * 4], menu[BOX_W * BOX_H * 4];
     *dirty = 0;
     if (!start()) return NULL;
+    if (part >= 4) {
+        const uint8_t *bar = frame(part == 5, sw, sh);
+        static uint8_t given[2];
+        if (!bar) return NULL;
+        if (!given[part - 4]) given[part - 4] = *dirty = 1;
+        *w = BAR_W; *h = BAR_H; *x = 0; *y = part == 5 ? sh - BAR_H : 0;
+        return bar;
+    }
     if (part == 0) {
         static struct timespec since, last;
         static int shown, was_on;

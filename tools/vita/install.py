@@ -26,7 +26,11 @@ LOGO = "sce_sys/livearea/contents/icon1.png"   # the game's name as a picture
 UNUSED = re.compile(r"(^|/)sce_sys/(package|manual|livearea|clearsign|keystone|icon0\.png|pic0\.png)(/|$)", re.I)   # of a translation
 TOOLS = re.compile(r"\.(exe|dll|bat|cmd)$", re.I)   # unless the game has a file of that name
 LIMIT = 4 << 30
-SKIP = re.compile(r"(^|/)(\.DS_Store|eboot\.bin|sce_module|sce_pfs|sce_sys/(package|manual|livearea|clearsign|keystone))(/|$)")
+SKIP = re.compile(r"(^|/)(\.DS_Store|sce_module|sce_pfs|sce_sys/(package|manual|livearea|clearsign|keystone))(/|$)")   # eboot.bin stays: a translation put in later is made from it (port/setup.py)
+
+class Problem(SystemExit):
+    """What is wrong, in words for this Mac's terminal; port/setup.py says it in Korean by its key."""
+    def __init__(self, key, words, **about): super().__init__(words); self.key, self.about = key, about
 
 def sfo(b):
     keys, data, n = struct.unpack_from("<3I", b, 8)
@@ -53,14 +57,14 @@ def patch_files(src, game, gid):
             return i.filename
         names = {name(i): i for i in z.infolist() if not slash(i.filename).endswith("/")}
         for i in names.values():
-            if i.file_size > LIMIT: sys.exit(f"{src}: {i.filename} is larger than any file of a Vita game")
+            if i.file_size > LIMIT: raise Problem("patch-damaged", f"{src}: {i.filename} is larger than any file of a Vita game")
         read = lambda n: z.read(names[n])
     have = {os.path.relpath(os.path.join(d, f), game).lower(): os.path.relpath(os.path.join(d, f), game) for d, _, fs in os.walk(game) for f in fs}
     made, patcher = set(), False
     for c in [n for n in names if slash(n).rsplit("/", 1)[-1] == "patch_config.json"][:1]:   # a patcher: its deltas are applied here
         cfg, at = json.loads(read(c).decode("utf-8-sig")), slash(c).rpartition("/")[0]
-        if cfg.get("game_id") not in (None, gid): sys.exit(f"{src}: made for {cfg['game_id']}, not {gid}")
-        tool = shutil.which("xdelta3") or next((p for p in ("/opt/homebrew/bin/xdelta3", "/usr/local/bin/xdelta3") if os.path.isfile(p)), None)
+        if cfg.get("game_id") not in (None, gid): raise Problem("patch-game", f"{src}: made for {cfg['game_id']}, not {gid}")
+        tool = next((p for p in (f"{os.path.dirname(os.path.abspath(__file__))}/xdec",) if os.path.isfile(p)), None) or shutil.which("xdelta3") or next((p for p in ("/opt/homebrew/bin/xdelta3", "/usr/local/bin/xdelta3") if os.path.isfile(p)), None)
         if not tool: sys.exit("this translation is a set of xdelta files: brew install xdelta")
         by = {slash(n): n for n in names}
         extra = [p for p in cfg["patches"] if p.get("type") == "dlc"]   # for add-ons, which are not installed here
@@ -69,11 +73,11 @@ def patch_files(src, game, gid):
             for p in cfg["patches"]:
                 if p in extra: continue
                 real = have.get(slash(p["game_path"]).lower())
-                if not real: sys.exit(f"{src}: the game has no {p['game_path']}")
+                if not real: raise Problem("patch-files", f"{src}: the game has no {p['game_path']}", file=p["game_path"])
                 if hashlib.md5(open(f"{game}/{real}", "rb").read()).hexdigest() != p["md5_original"].lower():
-                    sys.exit(f"{real} is not the file this translation was made for ({cfg.get('description', 'another version of the game')}); it may need the game's update: --update <update.pkg>")
+                    raise Problem("patch-version", f"{real} is not the file this translation was made for ({cfg.get('description', 'another version of the game')}); it may need the game's update: --update <update.pkg>", file=real)
                 delta = by.get((at + "/" if at else "") + slash(p["patch_file"]))
-                if not delta: sys.exit(f"{src}: {p['patch_file']} is missing")
+                if not delta: raise Problem("patch-damaged", f"{src}: {p['patch_file']} is missing")
                 open(f"{tmp}/delta", "wb").write(read(delta))
                 most = int(p.get("size_patched") or 4 * os.path.getsize(f"{game}/{real}") + (64 << 20))   # a small delta can ask for any amount of output
                 with subprocess.Popen([tool, "-d", "-c", "-s", f"{game}/{real}", f"{tmp}/delta"], stdout=subprocess.PIPE) as x:
@@ -81,11 +85,14 @@ def patch_files(src, game, gid):
                     if len(out) > min(most, LIMIT): x.kill()
                 want = p.get("sha256_patched"), p.get("md5_patched")
                 if (want[0] and hashlib.sha256(out).hexdigest() != want[0].lower()) or (want[1] and hashlib.md5(out).hexdigest() != want[1].lower()) or not any(want):
-                    sys.exit(f"{real}: the patched file is not what the translation says it should be")
+                    raise Problem("patch-result", f"{real}: the patched file is not what the translation says it should be", file=real)
                 made.add(real.lower())
                 yield real, out
         own = {c} | {by.get((at + "/" if at else "") + slash(p["patch_file"])) for p in cfg["patches"]}
         names, patcher = {n: v for n, v in names.items() if n not in own}, True   # what else is there may be files for the game
+    others = {n for n in names if any(re.fullmatch(r"PCS[A-Z]\d{5}", x) and x != gid for x in slash(n).split("/")[:-1])}   # of other games, in one translation for several
+    if others and len(others) == len(names) and not made: raise Problem("patch-game", f"{src}: nothing in it is for {gid}")
+    names = {n: v for n, v in names.items() if n not in others}
     best = {}
     for n in names:   # the prefix under which most names are files of the game
         parts = n.replace("\\", "/").split("/")
@@ -95,8 +102,12 @@ def patch_files(src, game, gid):
                 break
     if not best:
         if made: return
-        sys.exit(f"{src}: no file in it has the name of one of the game's files")
+        raise Problem("patch-files", f"{src}: no file in it has the name of one of the game's files", file="")
     top = max(best, key=best.get)
+    about = next((n for n in names if slash(n).lower() == f"{top}/sce_sys/param.sfo".lstrip("/").lower()), None)
+    if about:
+        its = sfo(read(about)).get("TITLE_ID", b"").split(b"\0")[0].decode("ascii", "replace")
+        if its and its != gid: raise Problem("patch-game", f"{src}: made for {its}, not {gid}")
     for n in sorted(names):
         m = slash(n)
         m = m[len(top) + 1:] if top and m.startswith(top + "/") else m if not top else None
@@ -228,7 +239,7 @@ def install(o, game=None, elfs=None):
     with open(dump["eboot.elf"][0], "rb") as f:
         if f.read(4) != b"\x7fELF": sys.exit("the dumped program is no ELF")
     missing = [f for f in BUILT if not os.path.isfile(f"{R}/vita/build/{f}")]
-    if missing: sys.exit("not built: " + ", ".join(missing) + " (sh vita/build.sh; tools/vita/build.sh)")
+    if missing: sys.exit("not built: " + ", ".join(missing) + " (sh tools/vita/bridge.sh; sh tools/vita/build.sh)")
     named = next((b for n, b in patch if n.lower() == "sce_sys/param.sfo"), None) or open(f"{game}/sce_sys/param.sfo", "rb").read()   # a translation names the game too
     title = o.name or unicodedata.normalize("NFKC", sfo(named)["TITLE"].split(b"\0")[0].decode("utf-8", "replace")).replace("\n", " ")
     def clean(t):
@@ -277,7 +288,8 @@ def install(o, game=None, elfs=None):
         if p.wait() or broken: raise SystemExit("sending failed: run it again, it goes on with what is missing")
     T = f"{R}/tools/vita"
     lib32 = f"{R}/vita/lib32"
-    send(base, [(os.path.basename(f), f"{R}/vita/build/{f}", 0o755) for f in BUILT] + [("play.sh", f"{T}/port/play.sh", 0o755), ("menu.sh", f"{T}/port/menu.sh", 0o755), ("selfelf.py", f"{T}/port/selfelf.py", 0o644), ("server.sh", f"{T}/server.sh", 0o755)] + [(f"lib32/{f}", os.path.realpath(f"{lib32}/{f}"), 0o755) for f in sorted(os.listdir(lib32)) if ".so" in f])
+    subprocess.run([sys.executable, f"{T}/port/frames.py", f"{R}/vita/ref/PlayStation-Vita-1101-FL.png", f"{R}/vita/build/frames"], check=True)
+    send(base, [(os.path.basename(f), f"{R}/vita/build/{f}", 0o755) for f in BUILT] + [("play.sh", f"{T}/port/play.sh", 0o755), ("menu.sh", f"{T}/port/menu.sh", 0o755), ("selfelf.py", f"{T}/port/selfelf.py", 0o644), ("server.sh", f"{T}/server.sh", 0o755)] + [(f"lib32/{f}", os.path.realpath(f"{lib32}/{f}"), 0o755) for f in sorted(os.listdir(lib32)) if ".so" in f] + [(f"frames/{f}", f"{R}/vita/build/frames/{f}", 0o644) for f in sorted(os.listdir(f"{R}/vita/build/frames"))])
     if o.menu:
         if not have: raise SystemExit(f"{o.id} is not on the card")
         files, dump = [], None
@@ -319,4 +331,4 @@ def install(o, game=None, elfs=None):
     if host: remote(f"[ -f {q(dest + '/media/box/' + ENTRY + '.png')} ] && exit 0; mkdir -p {q(dest)}/media/box && cd {q(base)} && ./pick --cover {q(base)} /tmp/srw-vita-cover.png && cp /tmp/srw-vita-cover.png {q(dest + '/media/box/' + ENTRY + '.png')}; rm -f /tmp/srw-vita-cover.png")   # the shelf's picture; one that is there stays
     print(f"done: Ports > {ENTRY} > {title}")
 
-main()
+if __name__ == "__main__": main()

@@ -23,7 +23,7 @@
 #include <zRIF/keyflate.h>
 
 #include <iostream>
-#include <sstream>
+#include <streambuf>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -37,10 +37,27 @@ std::string fs_utils::path_to_utf8(const fs::path &p) { return p.string(); }
 
 [[noreturn]] static void die(const std::string &why) { throw std::runtime_error(why); }
 
-// The libraries narrate on standard output, the licence's own key text included: none of that is shown.
-struct Quiet {
-    std::ostringstream talk; std::streambuf *before = std::cout.rdbuf(talk.rdbuf());
+// The libraries narrate on standard output, the licence's own key text included: none of that is shown. What they say of
+// each file they have done moves the count of the work.
+struct Quiet : std::streambuf {
+    std::string line; fs::path root; uint64_t done = 0, all = 0; int shown = -1; std::streambuf *before;
+    explicit Quiet(const fs::path &r) : root(r) {
+        std::error_code bad;
+        for (const auto &e : fs::recursive_directory_iterator(root, bad)) if (e.is_regular_file(bad)) all += e.file_size(bad);
+        before = std::cout.rdbuf(this);
+    }
     ~Quiet() { std::cout.rdbuf(before); }
+    int overflow(int c) override {
+        if (c != '\n') { if (c != EOF && line.size() < 4096) line += char(c); return 0; }
+        if (line.starts_with("Decrypted: ") || line.starts_with("Copied: ")) {
+            std::string n = line.substr(line.find(": ") + 2);
+            if (n.size() > 1 && n.front() == '"') n = n.substr(1, n.size() - 2);
+            std::error_code bad; const uint64_t size = fs::file_size(n, bad);
+            if (!bad) done += size;
+            if (const int now = all ? int(std::min<uint64_t>(done * 100 / all, 100)) : 0; now != shown) { shown = now; std::cerr << "decrypting " << now << "%\n"; }
+        }
+        line.clear(); return 0;
+    }
 };
 
 struct Ctr { // AES-128-CTR over the package's data area, from any 16-byte step
@@ -128,7 +145,7 @@ static void extract(Package &p, const fs::path &to) {
             const uint64_t n = std::min<uint64_t>(left, buf.size());
             p.part(at, buf.data(), n); o.write(reinterpret_cast<char *>(buf.data()), std::streamsize(n));
             at += n; left -= n; done += n;
-            if (const int now = int(done * 100 / p.size); now / 10 != shown / 10) { shown = now; std::cerr << "unpacking " << now << "%\n"; }
+            if (const int now = int(done * 100 / p.size); now != shown) { shown = now; std::cerr << "unpacking " << now << "%\n"; }
         }
         if (o.flush(); !o) die("writing " + out.string() + " failed (disk full?)");
     }
@@ -194,7 +211,7 @@ int main(int argc, char **argv) {
         std::cerr << "decrypting the files\n";
         const fs::path t = out / "licence.rif";
         { std::ofstream o(t, std::ios::binary); o.write(reinterpret_cast<const char *>(&l), sizeof l); }
-        apart("the files could not be decrypted: wrong licence, damaged package or full disk", [&] { Quiet q;
+        apart("the files could not be decrypted: wrong licence, damaged package or full disk", [&] { Quiet q(app);
         std::string z; { std::ifstream f(t, std::ios::binary | std::ios::ate); z = rif2zrif(f); }
         fs::remove(t);
         std::string src = app.string(), dst = src, none;

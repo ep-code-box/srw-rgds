@@ -9,7 +9,7 @@ elif ! git -C "$D" diff | cmp -s - "$T/dcrt.patch"; then echo "note: $D differs 
 rm -rf "$O"; mkdir -p "$O/inc"; for h in zlib.h zconf.h GLES2 GLES3 KHR freetype2 EGL; do ln -s "$K/$h" "$O/inc/$h"; done
 L=$S/usr/lib/arm-linux-gnueabihf; G=$S/usr/lib/gcc/arm-linux-gnueabihf/13; P=$D/third_party; V=$P/vita3k; Q=$R/vita/build/shader32
 M="--target=arm-linux-gnueabihf -marm -mcpu=cortex-a55 -mfpu=neon -mfloat-abi=hard -O2 -D_FILE_OFFSET_BITS=64 --sysroot=$S"
-H="-isystem $S/usr/include/arm-linux-gnueabihf -I$D/src -I$O/inc -I$O/inc/freetype2 -I$S/usr/include/SDL2"
+H="-isystem $S/usr/include/arm-linux-gnueabihf -I$D/src -I$T -I$O/inc -I$O/inc/freetype2 -I$S/usr/include/SDL2"
 A="$M $H"
 X="$M -std=c++23 -nostdinc++ -isystem $S/usr/include/c++/13 -isystem $S/usr/include/arm-linux-gnueabihf/c++/13 -isystem $S/usr/include/c++/13/backward $H"
 export A X N O Q
@@ -32,7 +32,7 @@ for f in main loader hle hle_kernel hle_libc hle_io savemgr zipread menutext hle
 F=$R/vita/build/h264   # the films' decoder
 if [ ! -f "$F/libavcodec.a" ] || [ "$T/h264/build.sh" -nt "$F/libavcodec.a" ]; then sh "$T/h264/build.sh"; fi
 "$N/clang" $A -I"$F/include" -std=gnu11 -Wall -c "$T/h264/film.c" -o "$O/film.o"
-for f in extra libc_host srwz3 gxm_null settings savedlg; do "$N/clang" $A -std=gnu11 -Wall -Wno-incompatible-pointer-types -c "$T/$f.c" -o "$O/$f.o"; done
+for f in extra libc_host srwz3 gxm_null settings savedlg zoom; do "$N/clang" $A -std=gnu11 -Wall -Wno-incompatible-pointer-types -c "$T/$f.c" -o "$O/$f.o"; done
 for f in "$D"/third_party/libatrac9/*.c; do "$N/clang" $A -w -c "$f" -o "$O/at9_$(basename "$f" .c).o"; done
 "$N/clang" $M -no-pie -rdynamic -Wl,--gc-sections --ld-path="$N/ld.lld" -nostdlib -L"$L" -o "$O/dcrt" "$L/crt1.o" "$L/crti.o" "$O"/*.o "$Q/shader.a" "$F/libavcodec.a" "$F/libavutil.a" "$G/libstdc++.a" "$R/vita/lib32/libz.so.1" -lm -lc "$L/libgcc_s.so.1" "$L/crtn.o"
 "$N/clang" $M -isystem "$S/usr/include/arm-linux-gnueabihf" -fPIC -shared -Wl,-soname,libsdlmini.so --ld-path="$N/ld.lld" -nostdlib -L"$L" -s -o "$O/libsdlmini.so" "$T/sdlmini.c" -lc "$L/libgcc_s.so.1"
