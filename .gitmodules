@@ -2,3 +2,4 @@
 	path = SRWZ-native/third_party/PS2Recomp
 	url = https://github.com/SloppyWyn/PS2Recomp.git
 	branch = srwz
+	ignore = dirty

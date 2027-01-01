@@ -1,9 +1,11 @@
 # boot program|CRC-32 of the version the executable was made from|executable|title
+# A game can have more than one line: Alpha 3 of the Korean patches 1.0.4 and 1.0.5 has the same code, so one executable plays both.
 # The menu lists the games in this order: by the day they came out (2002-03, 2003-03, 2005-07, 2007-06, 2007-12, 2008-09).
 SLPS_251.04|6c80ee3f|srw-impact|슈퍼로봇대전 임팩트
 SLPS_252.27|||제2차 슈퍼로봇대전 α
 SLPS_252.28|6ac0e902|srw-alpha2|제2차 슈퍼로봇대전 α
 SLPS_255.37|94afaebc|srw-alpha3|제3차 슈퍼로봇대전 α 종언의 은하로
+SLPS_255.37|3eaade76|srw-alpha3|제3차 슈퍼로봇대전 α 종언의 은하로
 SLPS_257.33|22982a28|srw-ogs|슈퍼로봇대전 OGs
 SLPS_258.36|97f90418|srw-ogg|슈퍼로봇대전 OG 외전
 SLPS_732.70|ddd7db5e|srwz-display|슈퍼로봇대전 Z
